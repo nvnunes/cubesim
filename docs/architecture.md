@@ -101,7 +101,12 @@ inputs take their pixel scale only from `PIXSCALE` and reject an explicit
 
 NPY loading uses `allow_pickle=False`. PSFs are copied, validated as finite,
 non-negative, nonempty 2D numeric arrays with positive total flux, centred
-using the established PSF centering operation, and normalized to unit sum.
+using the established PSF centering operation, and scaled to the reference
+flux. The caller can supply the full-plane flux or use the stamp integral.
+The optional halo fit lives in `_psf_halo.py`. It uses the measured stamp and
+full-plane flux during PSF configuration. The forward calculation evaluates
+that fit over the convolution grid. See [Set the PSF](api.md#set-the-psf).
+
 An optional instrument `[hybrid]` section supplies a magnitude zeropoint and
 three instrument-data-relative assets. `cubesim[hybrid]` is imported only for
 an active Hybrid-backed `run()`. Hybrid owns magnitude-to-photon conversion,

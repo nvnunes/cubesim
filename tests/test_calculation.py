@@ -21,6 +21,7 @@ from cubesim._calculation import (
     _sample_data,
     _shift_spectrum_by_velocity,
 )
+from cubesim._psf import Psf
 from cubesim._result import Signals
 
 
@@ -124,7 +125,7 @@ def test_prepare_psf_preserves_center_across_padding_cropping_and_parity(
     )
     psf.setflags(write=False)
 
-    prepared = _prepare_psf(psf, *model_shape)
+    prepared = _prepare_psf(Psf(psf, 1 * u.mas, None), *model_shape)
 
     center_x, center_y = _pixel_center_centroid(prepared)
     assert prepared.shape == model_shape
@@ -141,7 +142,7 @@ def test_spatial_convolution_and_detector_resampling_preserve_fractional_center(
     y, x = np.indices((9, 9))
     psf = np.exp(-0.5 * (((x - 4) / 1.2) ** 2 + ((y - 4) / 1.8) ** 2))
 
-    convolved = _convolve_spatial(profile, psf)
+    convolved = _convolve_spatial(profile, Psf(psf, 10 * u.mas, None))
     selection = SimpleNamespace(
         scale=SimpleNamespace(
             spaxels_y=3,
@@ -226,6 +227,7 @@ def test_varying_velocity_operator_matches_independent_small_array() -> None:
             [0.0, 0.0, 0.0],
         ]
     )
+    sampled_psf = Psf(psf, 1 * u.arcsec, None)
 
     actual = _assemble_varying_velocity_cube(
         selection,
@@ -234,7 +236,7 @@ def test_varying_velocity_operator_matches_independent_small_array() -> None:
         1 * u.arcsec,
         spectrum,
         velocity,
-        psf,
+        sampled_psf,
     )
 
     intrinsic = np.zeros((3, 3, len(high_wavelength)))
@@ -284,7 +286,7 @@ def test_varying_velocity_operator_matches_independent_small_array() -> None:
         1 * u.arcsec,
         spectrum,
         np.zeros((3, 3)) * u.km / u.s,
-        psf,
+        sampled_psf,
     ).value
     detector_shifted = np.zeros_like(unshifted)
     for y in range(3):

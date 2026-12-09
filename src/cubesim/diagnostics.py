@@ -19,7 +19,8 @@ class PsfStats:
         sr: Dimensionless Strehl ratio, or ``None`` without wavelength and pupil.
         fwhm: Contour-derived geometric-mean FWHM in angular units.
         ee_apertures: Full side lengths of the square EE apertures.
-        ee: Ensquared-energy fractions at ``ee_apertures``.
+        ee: Ensquared-energy fractions of the retained stamp's total flux
+            at ``ee_apertures``.
     """
 
     sr: u.Quantity | None

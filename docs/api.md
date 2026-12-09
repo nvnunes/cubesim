@@ -179,9 +179,50 @@ it when the telescope position angle or IFU rotation changes. CubeSim
 measures its centroid from a copy smoothed by a 0.5-pixel Gaussian, using pixel
 centers as coordinates. If either centroid coordinate is at least 0.01 pixel
 from the geometric center, the original array is shifted with cubic
-interpolation and zero-filled boundaries. Negative interpolation residuals are
-clipped, and the centered PSF is normalized to unit total. Calling
-`set_psf()` again replaces the previous PSF.
+interpolation and zero-filled boundaries. CubeSim clips negative interpolation
+residuals. By default, the supplied stamp defines the total flux and CubeSim
+normalizes the centered PSF to unity.
+
+Pass `full_flux` when the total flux before truncation is known. Supply a
+positive scalar in the same units as the sum of the stamp pixels. A stamp
+whose sum exceeds `full_flux` beyond numerical tolerance raises a
+`ValueError`. The centered stamp retains its fraction of the full-plane
+flux. With extrapolation disabled, cropping the kernel to the model grid
+can reduce that fraction further. Supply detector-oriented pixels and the scalar angular
+scale for the selected PSF. A Hybrid image in pointing coordinates needs
+the corresponding IFU rotation before calling `set_psf()`.
+
+```python
+etc.set_psf(
+    psf_image,
+    pixel_scale=psf_pixel_scale,
+    full_flux=psf_full_flux,
+)
+```
+
+Calling `set_psf()` again replaces the previous PSF.
+
+Set `extrapolate_halo=True` together with `full_flux` to estimate the missing
+wings of a truncated stamp. The default is `False`.
+
+```python
+etc.set_psf(
+    psf_image,
+    pixel_scale=psf_pixel_scale,
+    full_flux=psf_full_flux,
+    extrapolate_halo=True,
+)
+```
+
+The stamp must have a positive flux deficit beyond numerical tolerance
+and at least three populated outer annuli. CubeSim fits a circular Moffat
+profile to the supplied pixels before centering. A short transition joins
+the halo to the measured boundary. The exterior model uses the difference
+between `full_flux` and the stamp sum, including the transition. CubeSim
+centers both components on the convolution grid and integrates the resulting
+light in the IFU. The amount that reaches the detector depends on the IFU
+footprint. During `set_psf()`, invalid flux values and fit failures raise
+`ValueError`. Invalid argument types raise `TypeError`.
 
 An instrument bundle with a `[hybrid]` section can instead model one Hybrid
 AO PSF for the current IFU position. This requires the optional `cubesim[hybrid]`
@@ -210,8 +251,8 @@ constructing an ETC or configuring a pending request does not import Hybrid.
 
 Hybrid coordinates and its output image follow `(x, y)` and `[y, x]` in the
 telescope pointing frame. CubeSim rotates the image by the relative IFU
-rotation into detector axes before applying the same centering and
-normalization as a direct PSF. Telescope position angle is not applied a
+rotation into detector axes before applying the default centering and
+stamp normalization. Telescope position angle is not applied a
 second time. Whichever of `set_psf()` or `set_hybrid_psf()` is called last
 controls the next run; repeated Hybrid runs model afresh.
 

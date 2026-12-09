@@ -91,7 +91,8 @@ class PsfResult:
     """PSF retained with one calculation and its physical metadata.
 
     Attributes:
-        data: Centered, unit-normalized two-dimensional PSF in ``[y, x]`` order.
+        data: Centered PSF in ``[y, x]`` order. Its sum is the stamp's
+            fraction of the reference flux.
         pixel_scale: Angular scale of one PSF pixel.
         wavelength: Modelling wavelength, when known.
         pupil: Dimensionless telescope pupil, when supplied by the PSF model.

@@ -279,6 +279,8 @@ class Etc:
         psf: str | Path | Any,
         *,
         pixel_scale: Any | None = None,
+        full_flux: float | None = None,
+        extrapolate_halo: bool = False,
     ) -> None:
         """Set the achromatic PSF used by subsequent calculations.
 
@@ -290,6 +292,13 @@ class Etc:
             pixel_scale: Positive angular pixel scale required for NPY and
                 in-memory inputs. FITS inputs instead read ``PIXSCALE`` in
                 milliarcseconds per pixel.
+            full_flux: Positive full-plane PSF integral in the same units as
+                the sum of the supplied pixels. When given, the PSF retains
+                the fraction of that flux in its stamp. With ``None``, the
+                stamp defines the total flux.
+            extrapolate_halo: Fit and extend the outer wings using a Moffat
+                halo. Requires ``full_flux`` and a positive flux deficit
+                beyond numerical tolerance.
 
         Calling this method again replaces the previous PSF.
         Direct PSFs are already in IFU detector axes and are not rotated when
@@ -300,6 +309,8 @@ class Etc:
             psf,
             pixel_scale=pixel_scale,
             instrument_root=self._instrument.root,
+            full_flux=full_flux,
+            extrapolate_halo=extrapolate_halo,
         )
         self._hybrid_psf = None
 

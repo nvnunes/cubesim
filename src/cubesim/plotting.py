@@ -75,7 +75,7 @@ def plot_psf(
     radius: u.Quantity | None = None,
     cbar_range: _ColorbarRange | None = None,
 ) -> Figure:
-    """Plot the normalized PSF snapshot used by a calculation.
+    """Plot the retained PSF stamp used to construct the spatial kernel.
 
     Parameters
     ----------

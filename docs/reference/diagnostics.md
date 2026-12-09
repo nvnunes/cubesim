@@ -10,7 +10,9 @@ import cubesim.diagnostics as diagnostics
 measures the retained `result.psf`. The
 returned `PsfStats` contains Strehl when full Hybrid metadata is available,
 geometric-mean FWHM, and ensquared energy at the requested square-aperture
-widths. See the [Python API guide](../api.md#measure-the-psf) for an example.
+widths. Ensquared energy uses the retained stamp's total flux as its
+reference, including when the calculation uses halo extrapolation. See the
+[Python API guide](../api.md#measure-the-psf) for an example.
 
 ::: cubesim.diagnostics
     options:

@@ -15,9 +15,8 @@ from scipy.sparse import lil_matrix
 from scipy.special import gammaincinv, gammaln
 
 from cubesim._instrument import InstrumentDefinition, InstrumentSelection
-from cubesim._psf import Psf, _center_psf
+from cubesim._psf import Psf, _center_psf, _shift_psf
 from cubesim._result import (
-    _ApertureSamplingState,
     ApertureProjection,
     ApertureResult,
     ModelGrid,
@@ -25,6 +24,7 @@ from cubesim._result import (
     Signals,
     TargetModels,
     Variances,
+    _ApertureSamplingState,
 )
 from cubesim._variance import (
     in_field_aperture_variance_spectrum,
@@ -271,7 +271,7 @@ def _create_target_models(
             psf.pixel_scale,
             position_angle,
         )
-        spatial_convolved = _convolve_spatial(spatial_high, psf.data)
+        spatial_convolved = _convolve_spatial(spatial_high, psf)
         spatial_low, _ = _resample_spatial(
             spatial_convolved,
             psf.pixel_scale,
@@ -323,7 +323,6 @@ def _create_varying_velocity_target_models(
         spatial_high = np.ones(shape)
         spatial_convolved = None
         spatial_low = np.ones(shape)
-        psf_data = None
     else:
         if psf is None:
             raise ValueError("A spatially varying target requires a PSF.")
@@ -334,13 +333,12 @@ def _create_varying_velocity_target_models(
             high_scale,
             position_angle,
         )
-        spatial_convolved = _convolve_spatial(spatial_high, psf.data)
+        spatial_convolved = _convolve_spatial(spatial_high, psf)
         spatial_low, _ = _resample_spatial(
             spatial_convolved,
             high_scale,
             selection,
         )
-        psf_data = psf.data
 
     velocity_high = _create_velocity_high(
         target,
@@ -386,7 +384,7 @@ def _create_varying_velocity_target_models(
         high_scale,
         spectrum_high,
         velocity_high,
-        psf_data,
+        None if uniform else psf,
     )
     models = TargetModels(
         high=ModelGrid(
@@ -563,7 +561,7 @@ def _assemble_varying_velocity_cube(
     pixel_scale: u.Quantity,
     spectrum: u.Quantity,
     velocity: u.Quantity,
-    psf: np.ndarray | None,
+    psf: Psf | None,
 ) -> u.Quantity:
     ny, nx = spatial.shape
     scale = selection.scale
@@ -591,7 +589,10 @@ def _assemble_varying_velocity_cube(
             scale.spaxel_scale.to_value(u.arcsec) ** 2
             / pixel_scale.to_value(u.arcsec) ** 2
         )
-    chunk_size = max(1, _VELOCITY_CHUNK_ELEMENTS // (ny * nx))
+    plane_size = ny * nx
+    if psf is not None and psf.halo is not None:
+        plane_size = (ny + kernel.shape[0] - 1) * (nx + kernel.shape[1] - 1)
+    chunk_size = max(1, _VELOCITY_CHUNK_ELEMENTS // plane_size)
     for start in range(0, len(grid.high_wavelength), chunk_size):
         stop = min(start + chunk_size, len(grid.high_wavelength))
         shifted = _shift_spectrum_by_velocity(
@@ -961,32 +962,57 @@ def _sky_angle_to_array(
     return np.arctan2(y, x) * u.rad
 
 
-def _convolve_spatial(profile: np.ndarray, psf: np.ndarray) -> np.ndarray:
+def _convolve_spatial(profile: np.ndarray, psf: Psf) -> np.ndarray:
     ny, nx = profile.shape
-    psf = _prepare_psf(psf, ny, nx)
-    return fftconvolve(profile, psf, mode="same")
+    kernel = _prepare_psf(psf, ny, nx)
+    return fftconvolve(profile, kernel, mode="same")
 
 
-def _prepare_psf(psf: np.ndarray, ny: int, nx: int) -> np.ndarray:
-    psf = _pad_match_parity(psf, ny, nx)
-    py, px = psf.shape
+def _prepare_psf(psf: Psf, ny: int, nx: int) -> np.ndarray:
+    if psf.halo is not None:
+        # Include every pixel separation between the modeled source and IFU.
+        shift_y, shift_x = psf.halo.center_shift
+        sy, sx = psf.halo.stamp.shape
+        pad_y = max(0, (2 * ny - sy) // 2) + int(np.ceil(abs(shift_y)))
+        pad_x = max(0, (2 * nx - sx) // 2) + int(np.ceil(abs(shift_x)))
+        # Pad the measured footprint before shifting so centering retains its edges.
+        stamp = np.pad(psf.halo.stamp, ((pad_y, pad_y), (pad_x, pad_x)))
+        halo = psf.halo.render(stamp.shape)
+        prepend_y = (ny - sy) % 2
+        prepend_x = (nx - sx) % 2
+        parity = ((prepend_y, 0), (prepend_x, 0))
+        shift = (shift_y - prepend_y / 2, shift_x - prepend_x / 2)
+        centered_stamp = _shift_psf(np.pad(stamp, parity), shift)
+        centered_halo = _shift_psf(np.pad(halo, parity), shift)
+        centered_stamp *= stamp.sum() / centered_stamp.sum()
+        halo_sum = centered_halo.sum()
+        if halo_sum > 0:
+            centered_halo *= halo.sum() / halo_sum
+        return centered_stamp + centered_halo
+
+    kernel = _pad_match_parity(psf.data, ny, nx)
+    py, px = kernel.shape
     if py > ny:
         start = (py - ny) // 2
-        psf = psf[start : start + ny, :]
+        kernel = kernel[start : start + ny, :]
         py = ny
     if px > nx:
         start = (px - nx) // 2
-        psf = psf[:, start : start + nx]
+        kernel = kernel[:, start : start + nx]
         px = nx
     if py < ny or px < nx:
         padded = np.zeros((ny, nx))
         offset_y = max(0, (ny - py) // 2)
         offset_x = max(0, (nx - px) // 2)
-        padded[offset_y : offset_y + py, offset_x : offset_x + px] = psf
-        psf = padded
-    psf = np.array(_center_psf(psf), copy=True)
-    psf /= psf.sum()
-    return psf
+        padded[offset_y : offset_y + py, offset_x : offset_x + px] = kernel
+        kernel = padded
+    retained_flux = float(kernel.sum()) if psf.full_flux is not None else 1.0
+    if retained_flux == 0:
+        return kernel
+    kernel = np.array(_center_psf(kernel), copy=True)
+    kernel /= kernel.sum()
+    kernel *= retained_flux
+    return kernel
 
 
 def _pad_match_parity(psf: np.ndarray, ny: int, nx: int) -> np.ndarray:

@@ -21,10 +21,16 @@ When a PSF is configured, the result also contains:
 
 | Attribute | Meaning | Shape |
 | --- | --- | --- |
-| `psf` | Applied PSF image and physical metadata | structured object |
+| `psf` | Retained PSF stamp and physical metadata | structured object |
 
-`result.psf.data` is the centered, unit-normalized 2D image in `[y, x]`
-order. `result.psf.pixel_scale` is its positive angular pixel scale, and
+`result.psf.data` is the centered 2D stamp in `[y, x]` order. Its sum is the
+stamp's fraction of the full-plane flux when supplied through `full_flux`,
+and 1 when the stamp defines the total. The extrapolated halo contributes
+to the convolved target model and detector cubes. PSF plots and
+[diagnostics](diagnostics.md) use the retained stamp. The halo fit stays
+with the configured ETC, and CubeSim builds the kernel during convolution.
+Keep the original PSF configuration to identify or reproduce an extrapolation.
+`result.psf.pixel_scale` is the stamp's positive angular pixel scale, and
 `result.psf.telescope_diameter` is the telescope diameter used by the PSF
 model or instrument. `result.psf.wavelength` and `result.psf.pupil` are
 populated for Hybrid-modelled PSFs; direct PSFs leave them as `None`. The pupil

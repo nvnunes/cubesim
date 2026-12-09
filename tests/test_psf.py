@@ -8,6 +8,7 @@ import pytest
 from astropy.io import fits
 
 import cubesim
+from cubesim._psf import load_psf
 
 
 def test_set_psf_copies_centers_and_normalizes_array(instrument_data) -> None:
@@ -34,6 +35,138 @@ def test_set_psf_copies_centers_and_normalizes_array(instrument_data) -> None:
     assert np.allclose(etc._psf.data, expected, rtol=1e-11, atol=1e-14)
     assert not etc._psf.data.flags.writeable
     assert etc._psf.pixel_scale == 10 * u.mas
+
+
+@pytest.mark.parametrize("rotating", [False, True])
+def test_full_flux_scales_target_signal_and_shot_noise(instrument_data, rotating):
+    etc = _source_etc(instrument_data, rotating=rotating)
+    image = np.zeros((5, 5))
+    image[0, 1] = 3.0
+    etc.set_psf(image, pixel_scale=10 * u.mas)
+    normalized = etc.run()
+
+    etc.set_psf(image, pixel_scale=10 * u.mas, full_flux=5.0)
+    truncated = etc.run()
+
+    assert truncated.psf.data.sum() == pytest.approx(0.6)
+    for actual, reference in [
+        (truncated.signals.target, normalized.signals.target),
+        (truncated.variances.target, normalized.variances.target),
+    ]:
+        assert reference.value.max() > 0
+        np.testing.assert_allclose(actual.value, reference.value * 0.6, atol=1e-8)
+    np.testing.assert_array_equal(truncated.signals.sky, normalized.signals.sky)
+
+
+def test_full_flux_retains_losses_when_kernel_exceeds_ifu(instrument_data):
+    etc = _source_etc(instrument_data)
+    psf = np.ones((25, 25))
+    etc.set_psf(psf, pixel_scale=10 * u.mas, full_flux=1250.0)
+
+    result = etc.run(include_models=True)
+
+    assert result.psf.data.sum() == pytest.approx(0.5)
+    spaxels = result.models.targets[0].low.spatial
+    # Each of the 12 spaxels covers 25 pixels of this flat PSF.
+    np.testing.assert_allclose(spaxels, 25 / 1250, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "full_flux", [True, "10", 0.0, -1.0, np.inf, np.nan, 8.0],
+)
+def test_set_psf_rejects_invalid_full_flux(instrument_data, full_flux):
+    etc = cubesim.Etc(instrument_data)
+    with pytest.raises((TypeError, ValueError), match="full_flux"):
+        etc.set_psf(np.ones((3, 3)), pixel_scale=10 * u.mas, full_flux=full_flux)
+
+
+@pytest.mark.parametrize("rotating", [False, True])
+def test_extrapolated_halo_increases_target_signal(instrument_data, rotating):
+    etc = _source_etc(instrument_data, rotating=rotating)
+    y, x = np.indices((12, 12)) - 5.5
+    width = 2.5
+    index = 1.5
+    stamp = (1 + (x**2 + y**2) / width**2) ** -index
+    full_flux = np.pi * width**2 / (index - 1)
+    etc.set_psf(stamp, pixel_scale=10 * u.mas, full_flux=full_flux)
+    baseline = etc.run(include_models=True)
+
+    etc.set_psf(
+        stamp, pixel_scale=10 * u.mas, full_flux=full_flux, extrapolate_halo=True
+    )
+    extended = etc.run(include_models=True)
+
+    np.testing.assert_array_equal(extended.psf.data, baseline.psf.data)
+    np.testing.assert_array_equal(extended.signals.sky, baseline.signals.sky)
+    assert extended.signals.target.sum() > baseline.signals.target.sum()
+    assert extended.models.targets[0].low.spatial.sum() < 1.0
+    assert extended.signals.target.value.max() == pytest.approx(
+        baseline.signals.target.value.max(), rel=0.01
+    )
+
+
+def test_halo_recovers_withheld_wings_of_off_center_psf(instrument_data):
+    y, x = np.indices((60, 60)) - 29.5
+    width = 6.0
+    index = 1.5
+    image = (1 + ((x - 0.3) ** 2 + (y + 0.4) ** 2) / width**2) ** -index
+    stamp = image[10:-10, 10:-10]
+    full_flux = np.pi * width**2 / (index - 1)
+    psf = load_psf(
+        stamp,
+        pixel_scale=10 * u.mas,
+        instrument_root=instrument_data,
+        full_flux=full_flux,
+        extrapolate_halo=True,
+    )
+    assert psf.halo is not None
+    np.testing.assert_array_equal(psf.halo.stamp, stamp / full_flux)
+    inferred = psf.halo.render(image.shape)
+    assert not inferred[10:-10, 10:-10].any()
+    measured_flux = (image.sum() - stamp.sum()) / full_flux
+    assert inferred.sum() == pytest.approx(measured_flux, rel=0.08)
+
+
+@pytest.mark.parametrize("size", [12, 24])
+def test_halo_sampling_respects_flux_budget_for_steep_wings(instrument_data, size):
+    y, x = np.indices((size, size)) - (size - 1) / 2
+    width = size / 5
+    index = 2.5
+    stamp = (1 + (x**2 + y**2) / width**2) ** -index
+    full_flux = np.pi * width**2 / (index - 1)
+    psf = load_psf(
+        stamp,
+        pixel_scale=10 * u.mas,
+        instrument_root=instrument_data,
+        full_flux=full_flux,
+        extrapolate_halo=True,
+    )
+    assert psf.halo is not None
+    far_halo_flux = psf.halo.render((512, 512)).sum()
+    assert 0 < psf.halo.render((size + 4, size + 4)).sum() < far_halo_flux
+    assert psf.data.sum() + far_halo_flux <= 1 + 1e-12
+
+
+@pytest.mark.parametrize(
+    ("full_flux", "extrapolate_halo", "error"),
+    [
+        (None, True, "requires full_flux"),
+        (9.0, True, "below full_flux"),
+        (10.0, True, "outer annuli"),
+        (10.0, "yes", "must be a boolean"),
+    ],
+)
+def test_set_psf_rejects_invalid_halo_requests(
+    instrument_data, full_flux, extrapolate_halo, error
+):
+    etc = cubesim.Etc(instrument_data)
+    with pytest.raises((TypeError, ValueError), match=error):
+        etc.set_psf(
+            np.ones((3, 3)),
+            pixel_scale=10 * u.mas,
+            full_flux=full_flux,
+            extrapolate_halo=extrapolate_halo,
+        )
 
 
 @pytest.mark.parametrize("shape", [(31, 35), (32, 36)])
@@ -147,3 +280,30 @@ def _pixel_center_centroid(array: np.ndarray) -> tuple[float, float]:
         float(((x + 0.5) * array).sum() / total),
         float(((y + 0.5) * array).sum() / total),
     )
+
+
+def _source_etc(instrument_data, *, rotating=False) -> cubesim.Etc:
+    etc = cubesim.Etc(instrument_data)
+    etc.configure(scale="50mas", disperser="r3000.yj", atmosphere="airmass10_pwv10")
+    spatial = cubesim.Point()
+    velocity = None
+    if rotating:
+        spatial = cubesim.Gaussian(fwhm=30 * u.mas)
+        velocity = cubesim.RotatingDisk(
+            maximum_velocity=200 * u.km / u.s,
+            turnover_radius=50 * u.mas,
+            inclination=45 * u.deg,
+            position_angle=45 * u.deg,
+        )
+    etc.add_target(
+        ifu_offset=(0 * u.mas, 0 * u.mas),
+        spatial=spatial,
+        spectrum=cubesim.GaussianLines(
+            wavelength=1.1 * u.um,
+            flux=1e-17 * u.erg / (u.s * u.cm**2),
+            dispersion=40 * u.km / u.s,
+        ),
+        velocity=velocity,
+    )
+    etc.set_exposure(time=100 * u.s, n_target=2)
+    return etc
