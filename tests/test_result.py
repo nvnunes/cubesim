@@ -68,15 +68,14 @@ def test_fits_stores_key_datacubes_and_metadata(
     result.save(path)
 
     with fits.open(path, checksum=True) as hdus:
-        expected = {
+        assert [hdu.name for hdu in hdus] == [
             "PRIMARY",
-            "WAVELEN",
             "SNR",
+            "WAVELEN",
             "SIGNAL",
             "BACKGROUND",
             "VARIANCE",
-        }
-        assert {hdu.name for hdu in hdus} == expected
+        ]
         assert hdus[0].header["NTARGET"] == 2
         assert hdus[0].header["NSKY"] == 2
         assert "NCUBES" not in hdus[0].header
@@ -86,45 +85,39 @@ def test_fits_stores_key_datacubes_and_metadata(
         assert hdus["SIGNAL"].header["BUNIT"] == "electron"
         assert hdus["BACKGROUND"].header["BUNIT"] == "electron"
         assert hdus["VARIANCE"].header["BUNIT"] == "electron2"
-        assert hdus["SNR"].header["CTYPE2"] == "XOFFSET"
-        wcs = WCS(hdus["SNR"].header)
-        spectral_pixels = np.array([[0, 0, 0], [1, 0, 0]], dtype=float)
+        header = hdus["SNR"].header
+        assert header["CTYPE1"] == "XOFFSET"
+        assert header["CTYPE2"] == "YOFFSET"
+        assert header["CTYPE3"] == "WAVE"
+        ny, nx, channels = result.snr.shape
+        assert (header["NAXIS1"], header["NAXIS2"], header["NAXIS3"]) == (nx, ny, channels)
+        wcs = WCS(header)
+        spectral_pixels = np.array([[0, 0, 0], [0, 0, 1]], dtype=float)
         spectral_world = wcs.all_pix2world(spectral_pixels, 0)
-        assert np.allclose(
-            spectral_world[:, 0],
+        np.testing.assert_allclose(
+            spectral_world[:, 2],
             result.wavelength[:2].to_value(u.m),
+            rtol=1e-12,
         )
-        reference_pixel = np.array(
-            [[0, (result.snr.shape[1] - 1) / 2, (result.snr.shape[0] - 1) / 2]]
-        )
+        reference_pixel = [[(nx - 1) / 2, (ny - 1) / 2, 0]]
         reference_world = wcs.all_pix2world(reference_pixel, 0)[0]
-        assert reference_world[0] == pytest.approx(
-            result.wavelength[0].to_value(u.m)
-        )
+        assert reference_world[0] == pytest.approx(0.0, abs=1e-15)
         assert reference_world[1] == pytest.approx(0.0, abs=1e-15)
-        assert reference_world[2] == pytest.approx(0.0, abs=1e-15)
+        assert reference_world[2] == pytest.approx(result.wavelength[0].to_value(u.m))
         pixel_scale = (50 * u.mas).to_value(u.deg)
         angle = np.deg2rad(30)
-        assert hdus["SNR"].header["CD2_2"] == pytest.approx(
-            -pixel_scale * np.cos(angle)
-        )
-        assert hdus["SNR"].header["CD2_3"] == pytest.approx(pixel_scale * np.sin(angle))
-        assert hdus["SNR"].header["CD3_2"] == pytest.approx(pixel_scale * np.sin(angle))
-        assert hdus["SNR"].header["CD3_3"] == pytest.approx(pixel_scale * np.cos(angle))
-        assert hdus["SNR"].data.shape == result.snr.shape
-        assert np.array_equal(hdus["SIGNAL"].data, result.signals.target.value)
-        assert np.array_equal(
-            hdus["BACKGROUND"].data,
-            (
-                result.signals.sky
-                + result.signals.thermal
-                + result.signals.dark
-            ).value,
-        )
-        assert np.array_equal(
-            hdus["VARIANCE"].data,
-            result.variances.total.value,
-        )
+        assert header["CD1_1"] == pytest.approx(-pixel_scale * np.cos(angle))
+        assert header["CD1_2"] == pytest.approx(pixel_scale * np.sin(angle))
+        assert header["CD2_1"] == pytest.approx(pixel_scale * np.sin(angle))
+        assert header["CD2_2"] == pytest.approx(pixel_scale * np.cos(angle))
+        background = result.signals.sky + result.signals.thermal + result.signals.dark
+        for name, cube in {
+            "SNR": result.snr,
+            "SIGNAL": result.signals.target.value,
+            "BACKGROUND": background.value,
+            "VARIANCE": result.variances.total.value,
+        }.items():
+            np.testing.assert_array_equal(hdus[name].data, cube.transpose(2, 0, 1))
 
 
 def test_fits_uses_celestial_wcs_for_absolute_pointing(
@@ -139,58 +132,64 @@ def test_fits_uses_celestial_wcs_for_absolute_pointing(
 
     with fits.open(path) as hdus:
         header = hdus["SNR"].header
-        assert header["CTYPE2"] == "RA---TAN"
-        assert header["CTYPE3"] == "DEC--TAN"
-        assert header["CRVAL2"] == pytest.approx(120.0)
-        assert header["CRVAL3"] == pytest.approx(25.0)
+        assert header["CTYPE1"] == "RA---TAN"
+        assert header["CTYPE2"] == "DEC--TAN"
+        assert header["CRVAL1"] == pytest.approx(120.0)
+        assert header["CRVAL2"] == pytest.approx(25.0)
         wcs = WCS(header)
-        reference_pixel = np.array(
-            [[0, (result.snr.shape[1] - 1) / 2, (result.snr.shape[0] - 1) / 2]]
-        )
+        ny, nx, _ = result.snr.shape
+        reference_pixel = [[(nx - 1) / 2, (ny - 1) / 2, 0]]
         reference_world = wcs.all_pix2world(reference_pixel, 0)[0]
-        assert reference_world[0] == pytest.approx(
-            result.wavelength[0].to_value(u.m)
-        )
-        assert reference_world[1] == pytest.approx(120.0)
-        assert reference_world[2] == pytest.approx(25.0)
+        assert reference_world[0] == pytest.approx(120.0)
+        assert reference_world[1] == pytest.approx(25.0)
+        assert reference_world[2] == pytest.approx(result.wavelength[0].to_value(u.m))
 
 
+@pytest.mark.parametrize("n", [1, 2])
 def test_sampled_cube_saves_data_seed_metadata_and_wcs(
     instrument_data,
     tmp_path,
+    n,
 ) -> None:
     result = _result(instrument_data)
-    sample = result.sample(n=2, seed=42)
+    sample = result.sample(n=n, seed=42)
     path = tmp_path / "cube-samples.fits"
 
     sample.save(path)
 
     with fits.open(path, checksum=True) as hdus:
-        assert {hdu.name for hdu in hdus} == {"PRIMARY", "WAVELEN", "DATA"}
+        assert [hdu.name for hdu in hdus] == ["PRIMARY", "DATA", "WAVELEN"]
         assert hdus[0].header["PRODUCT"] == "SAMPLED CUBE"
         assert hdus[0].header["RNGSEED"] == 42
-        assert hdus[0].header["NREAL"] == 2
+        assert hdus[0].header["NREAL"] == n
         assert hdus[0].header["INSTRUME"] == result.options.instrument
-        assert hdus["DATA"].header["BUNIT"] == "electron"
-        assert hdus["DATA"].header["CTYPE4"] == "REALIZATION"
-        wcs = WCS(hdus["DATA"].header)
-        spectral_pixels = np.array(
-            [[0, 0, 0, 0], [1, 0, 0, 0]],
-            dtype=float,
-        )
+        header = hdus["DATA"].header
+        assert header["BUNIT"] == "electron"
+        assert header["CTYPE3"] == "WAVE"
+        if n == 1:
+            assert "CTYPE4" not in header
+            expected_data = sample.data.value.transpose(2, 0, 1)
+        else:
+            assert header["CTYPE4"] == "REALIZATION"
+            assert header["NAXIS4"] == n
+            expected_data = sample.data.value.transpose(0, 3, 1, 2)
+        wcs = WCS(header)
+        spectral_pixels = np.zeros((2, sample.data.ndim))
+        spectral_pixels[1, 2] = 1
         spectral_world = wcs.all_pix2world(spectral_pixels, 0)
-        assert np.allclose(
-            spectral_world[:, 0],
+        np.testing.assert_allclose(
+            spectral_world[:, 2],
             sample.wavelength[:2].to_value(u.m),
+            rtol=1e-12,
         )
-        assert np.array_equal(hdus["DATA"].data, sample.data.value)
+        np.testing.assert_array_equal(hdus["DATA"].data, expected_data)
         assert np.array_equal(
             hdus["WAVELEN"].data,
             sample.wavelength.value,
         )
 
     with pytest.raises(ValueError, match="read-only"):
-        sample.data[0, 0, 0, 0] = 0 * u.electron
+        sample.data[(0,) * sample.data.ndim] = 0 * u.electron
     with pytest.raises(FileExistsError):
         sample.save(path)
     sample.save(path, overwrite=True)

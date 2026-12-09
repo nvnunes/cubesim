@@ -219,18 +219,18 @@ def test_non_cardinal_off_axis_geometry_matches_sky_and_detector_values(
     with fits.open(path) as hdus:
         wcs = WCS(hdus["SNR"].header)
         reference = np.array(
-            [0, (result.snr.shape[1] - 1) / 2, (result.snr.shape[0] - 1) / 2]
+            [(result.snr.shape[1] - 1) / 2, (result.snr.shape[0] - 1) / 2, 0]
         )
         pixels = np.array(
             [
                 reference,
+                reference + [1, 0, 0],
                 reference + [0, 1, 0],
-                reference + [0, 0, 1],
-                reference + [0, detector_x_mas / 50, detector_y_mas / 50],
+                reference + [detector_x_mas / 50, detector_y_mas / 50, 0],
             ]
         )
         world = wcs.all_pix2world(pixels, 0)
-    sky = SkyCoord(world[:, 1] * u.deg, world[:, 2] * u.deg, frame="icrs")
+    sky = SkyCoord(world[:, 0] * u.deg, world[:, 1] * u.deg, frame="icrs")
     assert sky[0].separation(expected_ifu) < 1e-5 * u.mas
     assert sky[3].separation(expected_target) < 1e-4 * u.mas
 
@@ -337,15 +337,15 @@ def test_off_axis_fits_wcs_uses_ifu_center_and_combined_angle(
     with fits.open(path) as hdus:
         header = hdus["SNR"].header
         assert hdus[0].header["POSANGLE"] == pytest.approx(50)
-        assert header["CRVAL2"] == pytest.approx(result.options.ifu_center.icrs.ra.deg)
-        assert header["CRVAL3"] == pytest.approx(result.options.ifu_center.icrs.dec.deg)
+        assert header["CRVAL1"] == pytest.approx(result.options.ifu_center.icrs.ra.deg)
+        assert header["CRVAL2"] == pytest.approx(result.options.ifu_center.icrs.dec.deg)
         scale = (50 * u.mas).to_value(u.deg)
-        assert header["CD2_2"] == pytest.approx(-scale * np.cos(np.deg2rad(50)))
-        assert header["CD3_2"] == pytest.approx(scale * np.sin(np.deg2rad(50)))
-        reference_pixel = [[0, (result.snr.shape[1] - 1) / 2, (result.snr.shape[0] - 1) / 2]]
+        assert header["CD1_1"] == pytest.approx(-scale * np.cos(np.deg2rad(50)))
+        assert header["CD2_1"] == pytest.approx(scale * np.sin(np.deg2rad(50)))
+        reference_pixel = [[(result.snr.shape[1] - 1) / 2, (result.snr.shape[0] - 1) / 2, 0]]
         world = WCS(header).all_pix2world(reference_pixel, 0)[0]
-        assert world[1] == pytest.approx(result.options.ifu_center.icrs.ra.deg)
-        assert world[2] == pytest.approx(result.options.ifu_center.icrs.dec.deg)
+        assert world[0] == pytest.approx(result.options.ifu_center.icrs.ra.deg)
+        assert world[1] == pytest.approx(result.options.ifu_center.icrs.dec.deg)
 
 
 def test_direct_psf_stays_in_ifu_detector_axes(instrument_data) -> None:

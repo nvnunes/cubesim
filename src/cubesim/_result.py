@@ -768,21 +768,21 @@ def _freeze_nested_data(value: Any) -> None:
 
 def _fits_hdus(result: EtcResult) -> list[Any]:
     header = _fits_metadata(result)
-    cube_header = _cube_wcs(result)
+    cube_header = _cube_wcs(result.wavelength, result.snr.shape, result.options)
     background = (
         result.signals.sky + result.signals.thermal + result.signals.dark
     )
     return [
         fits.PrimaryHDU(header=header),
-        _image_hdu("WAVELEN", result.wavelength),
-        _image_hdu(
+        _cube_hdu(
             "SNR",
             result.snr * u.dimensionless_unscaled,
             header=cube_header,
         ),
-        _image_hdu("SIGNAL", result.signals.target, header=cube_header),
-        _image_hdu("BACKGROUND", background, header=cube_header),
-        _image_hdu("VARIANCE", result.variances.total, header=cube_header),
+        _image_hdu("WAVELEN", result.wavelength),
+        _cube_hdu("SIGNAL", result.signals.target, header=cube_header),
+        _cube_hdu("BACKGROUND", background, header=cube_header),
+        _cube_hdu("VARIANCE", result.variances.total, header=cube_header),
     ]
 
 
@@ -791,7 +791,7 @@ def _sampled_cube_hdus(sample: SampledCube) -> list[Any]:
     header["PRODUCT"] = "SAMPLED CUBE"
     header["RNGSEED"] = sample.seed
     header["NREAL"] = 1 if sample.data.ndim == 3 else sample.data.shape[0]
-    cube_header = _cube_wcs_values(
+    cube_header = _cube_wcs(
         sample.wavelength,
         sample.data.shape[-3:],
         sample.options,
@@ -804,8 +804,8 @@ def _sampled_cube_hdus(sample: SampledCube) -> list[Any]:
         cube_header["CD4_4"] = 1.0
     return [
         fits.PrimaryHDU(header=header),
+        _cube_hdu("DATA", sample.data, header=cube_header),
         _image_hdu("WAVELEN", sample.wavelength),
-        _image_hdu("DATA", sample.data, header=cube_header),
     ]
 
 
@@ -876,11 +876,17 @@ def _image_hdu(
     return fits.ImageHDU(data=np.asarray(data), header=image_header, name=name)
 
 
-def _cube_wcs(result: EtcResult) -> fits.Header:
-    return _cube_wcs_values(result.wavelength, result.snr.shape, result.options)
+def _cube_hdu(
+    name: str,
+    values: np.ndarray | u.Quantity,
+    *,
+    header: fits.Header,
+) -> fits.ImageHDU:
+    """Write X, Y, and wavelength as FITS axes 1, 2, and 3."""
+    return _image_hdu(name, np.moveaxis(values, -1, -3), header=header)
 
 
-def _cube_wcs_values(
+def _cube_wcs(
     wavelength: u.Quantity,
     shape: tuple[int, int, int],
     options: ResultOptions,
@@ -891,33 +897,31 @@ def _cube_wcs_values(
     angle = options.ifu_position_angle.to_value(u.rad)
     header = fits.Header()
     header["WCSAXES"] = 3
-    header["CTYPE1"] = "WAVE"
-    header["CUNIT1"] = "um"
-    header["CRPIX1"] = 1.0
-    header["CRVAL1"] = wavelength[0]
-    header["CD1_1"] = wavelength[1] - wavelength[0]
-    header["CRPIX2"] = (nx + 1) / 2
-    header["CRPIX3"] = (ny + 1) / 2
+    header["CUNIT1"] = "deg"
+    header["CUNIT2"] = "deg"
+    header["CRPIX1"] = (nx + 1) / 2
+    header["CRPIX2"] = (ny + 1) / 2
     center = options.ifu_center
     if center is None:
-        header["CTYPE2"] = "XOFFSET"
-        header["CTYPE3"] = "YOFFSET"
-        header["CUNIT2"] = "deg"
-        header["CUNIT3"] = "deg"
+        header["CTYPE1"] = "XOFFSET"
+        header["CTYPE2"] = "YOFFSET"
+        header["CRVAL1"] = 0.0
         header["CRVAL2"] = 0.0
-        header["CRVAL3"] = 0.0
     else:
         icrs = center.icrs
-        header["CTYPE2"] = "RA---TAN"
-        header["CTYPE3"] = "DEC--TAN"
-        header["CUNIT2"] = "deg"
-        header["CUNIT3"] = "deg"
-        header["CRVAL2"] = icrs.ra.to_value(u.deg)
-        header["CRVAL3"] = icrs.dec.to_value(u.deg)
-    header["CD2_2"] = -pixel_scale * np.cos(angle)
-    header["CD2_3"] = pixel_scale * np.sin(angle)
-    header["CD3_2"] = pixel_scale * np.sin(angle)
-    header["CD3_3"] = pixel_scale * np.cos(angle)
+        header["CTYPE1"] = "RA---TAN"
+        header["CTYPE2"] = "DEC--TAN"
+        header["CRVAL1"] = icrs.ra.to_value(u.deg)
+        header["CRVAL2"] = icrs.dec.to_value(u.deg)
+    header["CD1_1"] = -pixel_scale * np.cos(angle)
+    header["CD1_2"] = pixel_scale * np.sin(angle)
+    header["CD2_1"] = pixel_scale * np.sin(angle)
+    header["CD2_2"] = pixel_scale * np.cos(angle)
+    header["CTYPE3"] = "WAVE"
+    header["CUNIT3"] = "um"
+    header["CRPIX3"] = 1.0
+    header["CRVAL3"] = wavelength[0]
+    header["CD3_3"] = wavelength[1] - wavelength[0]
     return header
 
 

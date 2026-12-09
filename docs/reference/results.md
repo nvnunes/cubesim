@@ -247,14 +247,19 @@ The image extension layout is fixed:
 
 | Extension | Presence | Contents |
 | --- | --- | --- |
-| `WAVELEN` | always | Detector wavelength coordinate |
 | `SNR` | always | Signal-to-noise cube |
+| `WAVELEN` | always | Detector wavelength coordinate |
 | `SIGNAL` | always | Expected sky-subtracted target-electron cube |
 | `BACKGROUND` | always | Sky, thermal, and dark electron cube |
 | `VARIANCE` | always | Total electron-squared variance cube |
 
-Science images include `BUNIT`. FITS WCS axis 1 is wavelength, and axes 2 and 3
-are the spatial coordinates.
+DS9 opens the first image extension, `SNR`. Science images include `BUNIT`
+and store detector X, detector Y, and wavelength as FITS axes 1, 2, and 3.
+DS9 shows the spatial image by default and uses wavelength for the Cube
+slider. Astropy reads these images as `(wavelength, y, x)`. Use
+`np.moveaxis(data, -3, -1)` to recover CubeSim's in-memory order
+`(y, x, wavelength)`. Older cube files with `CTYPE1 = 'WAVE'` read
+directly in that order.
 
 ### Sampled FITS
 
@@ -268,16 +273,17 @@ aperture_sample = result.apertures[0].sample(n=1000, seed=91)
 aperture_sample.save("aperture_samples.fits")
 ```
 
-A sampled-cube file contains `WAVELEN` and `DATA` extensions. `DATA` uses the
+A sampled-cube file contains `DATA` followed by `WAVELEN`. `DATA` uses the
 same cube WCS and calculation metadata as deterministic result FITS files. A
-single realization is three-dimensional; multiple realizations use one
-four-dimensional image whose leading Python axis is the realization axis.
+single realization is three-dimensional. Multiple realizations use FITS
+axis 4, which Astropy reads as the leading axis in
+`(realization, wavelength, y, x)`.
 
 A sampled-aperture file contains `WAVELEN`, `DATA`, and `MASK` extensions. The
 primary header records the aperture name. A single integrated realization is
 stored as a one-element `DATA` image, while multiple realizations form a
-one-dimensional image. `MASK` stores the registered three-dimensional aperture
-definition.
+one-dimensional image. Astropy reads the registered aperture definition
+in `MASK` as `(y, x, wavelength)`.
 
 Both sample formats record `RNGSEED` and `NREAL` in the primary header. Sample
 files accept `.fits`, `.fit`, or `.fts`; existing files require
