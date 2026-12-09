@@ -879,7 +879,7 @@ def _create_spatial_high(
             ellip=1 - target.spatial.axis_ratio,
             x_0=0.0,
             y_0=0.0,
-            theta=-theta,
+            theta=theta,
         )
         profile = sersic(xx, yy)
         index = target.spatial.index

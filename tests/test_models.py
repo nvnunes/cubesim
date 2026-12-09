@@ -148,6 +148,44 @@ def test_sersic_and_constant_velocity_use_existing_compute_operators(
     assert abs(peak - expected) < 0.5 * np.diff(target.high.wavelength[:2])[0]
 
 
+def test_sersic_light_and_disk_rotation_share_the_sky_position_angle(
+    instrument_data,
+) -> None:
+    etc = _base_etc(instrument_data)
+    angle = 45 * u.deg
+    etc.add_target(
+        ifu_offset=(0 * u.arcsec, 0 * u.arcsec),
+        spatial=cubesim.Sersic(
+            effective_radius=60 * u.mas,
+            index=1,
+            axis_ratio=0.5,
+            position_angle=angle,
+        ),
+        spectrum=cubesim.GaussianLines(
+            wavelength=1.1 * u.micron,
+            flux=1e-17 * u.erg / (u.s * u.cm**2),
+            dispersion=40 * u.km / u.s,
+        ),
+        velocity=cubesim.RotatingDisk(
+            maximum_velocity=180 * u.km / u.s,
+            turnover_radius=60 * u.mas,
+            inclination=53 * u.deg,
+            position_angle=angle,
+        ),
+    )
+    etc.set_psf(np.ones((1, 1)), pixel_scale=10 * u.mas)
+    etc.set_exposure(time=100 * u.s, n_target=2)
+    model = etc.run(include_models=True).models.targets[0].high
+
+    y, x = (dimension // 2 for dimension in model.spatial.shape)
+    northeast, northwest = (y + 3, x - 3), (y + 3, x + 3)
+    southwest, southeast = (y - 3, x + 3), (y - 3, x - 3)
+    assert model.spatial[northeast] > model.spatial[northwest]
+    assert model.spatial[southwest] > model.spatial[southeast]
+    assert model.velocity[northeast] > 0 * u.km / u.s
+    assert model.velocity[southwest] < 0 * u.km / u.s
+
+
 def test_analytic_spatial_profile_retains_only_in_field_flux(instrument_data) -> None:
     etc = _base_etc(instrument_data)
     etc.add_target(
