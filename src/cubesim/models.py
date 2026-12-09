@@ -119,8 +119,10 @@ class SpatialImage:
 
     The input is copied, normalized to unit total, and stored read-only.
     FITS input must contain a two-dimensional image and ``PIXSCALE`` in
-    milliarcseconds per pixel. Celestial WCS scale, when present, must agree
-    with ``PIXSCALE`` and supplies the image orientation.
+    milliarcseconds per pixel. When present, celestial WCS supplies the
+    orientation at the image center, where it must describe square,
+    orthogonal pixels with a scale matching ``PIXSCALE``. CubeSim reverses
+    columns as needed to use its west-pointing x axis at zero position angle.
     """
 
     data: np.ndarray
@@ -168,20 +170,7 @@ class SpatialImage:
         data = _spatial_array(data, nonnegative=True, positive_sum=True)
         pixel_scale = _positive_quantity(pixel_scale, u.mas, "pixel_scale")
         if fits_header is not None:
-            wcs_angle, wcs_scale = _fits_spatial_wcs(fits_header)
-            if wcs_scale is not None and not np.isclose(
-                wcs_scale.to_value(u.mas),
-                pixel_scale.to_value(u.mas),
-                rtol=1e-6,
-            ):
-                raise ValueError("FITS celestial WCS scale conflicts with PIXSCALE.")
-            if wcs_angle is not None:
-                if position_angle is not None:
-                    raise ValueError(
-                        "FITS celestial WCS supplies orientation; do not pass "
-                        "position_angle."
-                    )
-                position_angle = wcs_angle
+            data, position_angle = _orient_fits_spatial(data, fits_header, pixel_scale)
         if position_angle is None:
             position_angle = 0 * u.deg
         position_angle = _finite_quantity(
@@ -287,11 +276,13 @@ class VelocityField:
 
     Input values must be finite. FITS input must contain a two-dimensional
     image, a velocity ``BUNIT``, and ``PIXSCALE`` in milliarcseconds per pixel.
-    Celestial WCS, when present, supplies the orientation and must agree with
-    ``PIXSCALE``. The field must cover the complete selected IFU after
-    transformation, and all sampled velocity magnitudes must remain below the
-    speed of light. These calculation-dependent checks are performed when the
-    ETC runs.
+    When present, celestial WCS supplies the orientation at the image center,
+    where it must describe square, orthogonal pixels with a scale matching
+    ``PIXSCALE``. CubeSim reverses columns as needed to match its spatial
+    convention while preserving the velocity signs. The field must cover
+    the complete selected IFU after transformation, and all sampled velocity
+    magnitudes must remain below the speed of light. These
+    calculation-dependent checks are performed when the ETC runs.
     """
 
     data: u.Quantity
@@ -347,15 +338,7 @@ class VelocityField:
         data = _velocity_array(data)
         pixel_scale = _positive_quantity(pixel_scale, u.mas, "pixel_scale")
         if fits_header is not None:
-            wcs_angle, wcs_scale = _fits_spatial_wcs(fits_header)
-            if wcs_scale is not None and not np.isclose(
-                wcs_scale.to_value(u.mas),
-                pixel_scale.to_value(u.mas),
-                rtol=1e-6,
-            ):
-                raise ValueError("FITS celestial WCS scale conflicts with PIXSCALE.")
-            if wcs_angle is not None:
-                position_angle = wcs_angle
+            data, position_angle = _orient_fits_spatial(data, fits_header, pixel_scale)
         if position_angle is None:
             position_angle = 0 * u.deg
         position_angle = _finite_quantity(
@@ -745,19 +728,39 @@ def _velocity_array(values: Any) -> u.Quantity:
     return array * u.km / u.s
 
 
-def _fits_spatial_wcs(
+def _orient_fits_spatial(
+    data: np.ndarray,
     header: fits.Header,
-) -> tuple[u.Quantity | None, u.Quantity | None]:
-    wcs = WCS(header)
+    pixel_scale: u.Quantity,
+) -> tuple[np.ndarray, u.Quantity | None]:
+    """Convert the signed sky axes to the orientation used by source models."""
+    wcs = WCS(header).celestial
     if not wcs.has_celestial:
-        return None, None
-    matrix = wcs.celestial.pixel_scale_matrix
-    scales = np.sqrt(np.sum(matrix**2, axis=0)) * u.deg
-    if not np.isclose(scales[0].value, scales[1].value, rtol=1e-6):
+        return data, None
+    cy, cx = (np.array(data.shape) - 1) / 2
+    center = wcs.pixel_to_world(cx, cy).icrs
+    neighbors = wcs.pixel_to_world(
+        cx + np.array([-0.5, 0.5, 0, 0]), cy + np.array([0, 0, -0.5, 0.5])
+    ).icrs
+    east, north = center.spherical_offsets_to(neighbors)
+    offsets = np.array([east.to_value(u.mas), north.to_value(u.mas)])
+    matrix = offsets[:, 1::2] - offsets[:, ::2]
+    scales = np.linalg.norm(matrix, axis=0)
+    if not np.all(np.isfinite(scales)) or np.any(scales <= 0):
+        raise ValueError("FITS celestial WCS must have finite, nonzero pixel axes.")
+    if not np.isclose(scales[0], scales[1], rtol=1e-6, atol=0):
         raise ValueError("FITS celestial WCS must use a square pixel scale.")
+    axes = matrix / scales
+    if abs(np.dot(axes[:, 0], axes[:, 1])) > 1e-6:
+        raise ValueError("FITS celestial WCS must have orthogonal pixel axes.")
+    if not np.isclose(scales.mean(), pixel_scale.to_value(u.mas), rtol=1e-6, atol=0):
+        raise ValueError("FITS celestial WCS scale conflicts with PIXSCALE.")
+    # The canonical source axes have negative parity in east/north coordinates.
+    if np.linalg.det(axes) > 0:
+        data = data[:, ::-1].copy()
     east, north = matrix[:, 1]
     angle = np.arctan2(east, north) * u.rad
-    return angle.to(u.deg), scales.mean().to(u.mas)
+    return data, angle.to(u.deg)
 
 
 def _positive_array_quantity(

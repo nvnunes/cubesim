@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 from astropy.table import QTable
+from astropy.wcs import WCS
 
 import cubesim
 
@@ -415,6 +416,103 @@ def test_spatial_image_fits_wcs_must_match_pixel_scale(tmp_path) -> None:
 
     with pytest.raises(ValueError, match="conflicts"):
         cubesim.SpatialImage(path)
+
+
+@pytest.mark.parametrize("swap_sky_axes", [False, True])
+def test_fits_pixel_orders_agree_at_nonzero_ifu_angle(
+    instrument_data, tmp_path, swap_sky_axes
+) -> None:
+    pixel_scale = 10 * u.mas
+    source_angle = 28 * u.deg
+    angle = source_angle.to_value(u.rad)
+    sky_matrix = pixel_scale.to_value(u.deg) * np.array(
+        [[-np.cos(angle), np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+    )
+    y, x = np.indices((41, 43)) - np.array([20, 21])[:, None, None]
+    image = np.exp(-((x + 3.0) ** 2 / 9 + (y - 1.0) ** 2 / 16))
+    velocity = 6.0 * x - 2.0 * y + 15.0
+
+    def calculate(spatial, velocity_field):
+        etc = _base_etc(instrument_data)
+        etc.set_pointing(position_angle=17 * u.deg)
+        etc.set_ifu_position(pointing_offset=(0 * u.mas, 0 * u.mas), rotation=36 * u.deg)
+        etc.add_target(
+            ifu_offset=(0 * u.mas, 0 * u.mas),
+            spatial=spatial,
+            spectrum=cubesim.GaussianLines(
+                wavelength=1.1 * u.micron,
+                flux=1e-17 * u.erg / (u.s * u.cm**2),
+                dispersion=40 * u.km / u.s,
+            ),
+            velocity=velocity_field,
+        )
+        etc.set_psf(np.ones((3, 3)), pixel_scale=pixel_scale)
+        etc.set_exposure(time=100 * u.s, n_target=2)
+        return etc.run(include_models=True)
+
+    reference = calculate(
+        cubesim.SpatialImage(image, pixel_scale=pixel_scale, position_angle=source_angle),
+        cubesim.VelocityField(
+            velocity * u.km / u.s, pixel_scale=pixel_scale, position_angle=source_angle
+        ),
+    )
+    for reverse_columns in (False, True):
+        wcs = WCS(naxis=2)
+        wcs.wcs.crpix = [22, 21]
+        wcs.wcs.crval = [359.99999, 25.0]
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        matrix = sky_matrix.copy()
+        if reverse_columns:
+            matrix[:, 0] *= -1
+        if swap_sky_axes:
+            wcs.wcs.crval = wcs.wcs.crval[::-1]
+            wcs.wcs.ctype = ["DEC--TAN", "RA---TAN"]
+            matrix = matrix[::-1]
+        wcs.wcs.cd = matrix
+        header = wcs.to_header()
+        header["PIXSCALE"] = pixel_scale.to_value(u.mas)
+        spatial_path = tmp_path / f"source-{reverse_columns}.fits"
+        velocity_path = tmp_path / f"velocity-{reverse_columns}.fits"
+        fits.writeto(
+            spatial_path, image[:, ::-1] if reverse_columns else image, header=header
+        )
+        header["BUNIT"] = "km s-1"
+        fits.writeto(
+            velocity_path,
+            velocity[:, ::-1] if reverse_columns else velocity,
+            header=header,
+        )
+
+        result = calculate(
+            cubesim.SpatialImage(spatial_path), cubesim.VelocityField(velocity_path)
+        )
+        np.testing.assert_allclose(
+            result.models.targets[0].high.velocity.to_value(u.km / u.s),
+            reference.models.targets[0].high.velocity.to_value(u.km / u.s),
+            atol=1e-5,
+        )
+        np.testing.assert_allclose(
+            result.signals.target.value, reference.signals.target.value, atol=1e-6
+        )
+
+
+@pytest.mark.parametrize("model", [cubesim.SpatialImage, cubesim.VelocityField])
+def test_fits_spatial_models_reject_sheared_square_scale(tmp_path, model) -> None:
+    wcs = WCS(naxis=2)
+    wcs.wcs.crpix = [2, 2]
+    wcs.wcs.crval = [120.0, 25.0]
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.cd = (10 * u.mas).to_value(u.deg) * np.array(
+        [[-1, 0.5], [0, np.sqrt(0.75)]]
+    )
+    header = wcs.to_header()
+    header["PIXSCALE"] = 10.0
+    header["BUNIT"] = "km s-1"
+    path = tmp_path / "sheared.fits"
+    fits.writeto(path, np.ones((3, 3)), header=header)
+
+    with pytest.raises(ValueError, match="orthogonal"):
+        model(path)
 
 
 def test_target_position_rotates_with_ifu_orientation(instrument_data) -> None:
