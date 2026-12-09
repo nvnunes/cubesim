@@ -54,12 +54,12 @@ def psf_stats(psf: PsfResult, *, ee_apertures: u.Quantity) -> PsfStats:
         raise ValueError("ee_apertures must be one-dimensional.")
 
     try:
-        from ao_stats import PsfMetadata, compute_psf_stats
+        from ao_core.stats import PsfMetadata, compute_psf_stats
     except ImportError as exc:
-        if exc.name == "ao_stats":
+        if exc.name in ("ao_core", "ao_core.stats"):
             raise ImportError(
                 "PSF diagnostics require the optional 'cubesim[stats]' extra. "
-                "Install it from the CubeSim checkout with pip install '.[stats]'."
+                "Install AO Core and enable the stats extra with pip install '.[stats]'."
             ) from exc
         raise
 

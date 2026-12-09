@@ -21,11 +21,11 @@ After the environment is ready, install CubeSim in editable mode with the
 ./.conda/bin/python -m pip install -e ".[dev,docs]"
 ```
 
-For PSF statistics, install AO Stats from a sibling checkout and enable the
-`stats` extra. The ETC example notebook and PSF diagnostics tests use it:
+For PSF statistics, install AO Core from a sibling checkout. The ETC
+example notebook and PSF diagnostics tests use this optional dependency:
 
 ```bash
-./.conda/bin/python -m pip install -e ../ao-stats
+./.conda/bin/python -m pip install -e ../ao-core
 ./.conda/bin/python -m pip install -e ".[dev,docs,stats]"
 ```
 
@@ -55,7 +55,8 @@ for previewing the same navigation and generated API reference while editing.
 ## Pre-commit Hook
 
 The repo includes a versioned hook at `.githooks/pre-commit`. On each commit,
-it runs the full test suite and the strict MkDocs build.
+it runs the full test suite and the strict MkDocs build. The hook requires
+`conda` on `PATH` to run commands in `./.conda`.
 
 Activate the versioned hooks path once per clone:
 

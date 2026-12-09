@@ -59,8 +59,8 @@ PSF loading in `cubesim/_psf.py`, and public
 result visualization in `cubesim/plotting.py`. Plotting is a submodule API and
 is intentionally not re-exported from the package root. PSF measurements live
 in the separate public `cubesim/diagnostics.py` submodule and delegate their
-numerical algorithms to the optional `ao-stats` dependency, loaded only when
-`psf_stats()` is called. Plotting without supplied statistics needs no AO Stats.
+numerical algorithms to `ao_core.stats` through the optional `stats` extra.
+CubeSim imports the measurements when `psf_stats()` is called.
 
 ## Contract Ownership
 

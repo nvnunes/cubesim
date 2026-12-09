@@ -26,8 +26,7 @@ Run the full test suite with:
 ./.conda/bin/python -m pytest -q
 ```
 
-Build the complete public documentation surface with strict navigation,
-cross-reference, and generated-reference validation:
+Build the public documentation and generated API reference in strict mode:
 
 ```bash
 ./.conda/bin/mkdocs build --strict
@@ -36,8 +35,9 @@ cross-reference, and generated-reference validation:
 The real Hybrid integration test in `tests/test_hybrid.py` runs when the
 optional `cubesim[hybrid]` extra is installed; otherwise that one test is
 skipped. The remaining Hybrid boundary tests run in the base environment.
-AO Stats integration tests and execution of `example/etc.ipynb` require the
-optional `cubesim[stats]` extra; they are skipped when AO Stats is absent.
+PSF diagnostics integration tests and execution of `example/etc.ipynb`
+require AO Core through the optional `cubesim[stats]` extra. These checks
+are skipped when AO Core is absent.
 The missing-dependency boundary test still runs in the base environment.
 
 ## Completion Expectations

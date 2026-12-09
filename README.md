@@ -34,11 +34,11 @@ CubeSim is not published on PyPI. Install it from this checkout:
 python -m pip install .
 ```
 
-For PSF statistics, install AO Stats from a sibling checkout and enable the
-`stats` extra:
+For PSF statistics, install [AO Core](https://github.com/nvnunes/ao-core)
+from a sibling checkout and enable the `stats` extra:
 
 ```bash
-python -m pip install -e ../ao-stats
+python -m pip install -e ../ao-core
 python -m pip install '.[stats]'
 ```
 

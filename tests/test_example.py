@@ -101,7 +101,7 @@ def test_example_notebook_runs_from_clean_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if filename == "etc.ipynb":
-        pytest.importorskip("ao_stats")
+        pytest.importorskip("ao_core.stats")
 
     example = tmp_path / "example"
     shutil.copytree(
