@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import astropy.units as u
@@ -912,28 +913,93 @@ def _resample_spatial_image(
     center_x: float,
     pointing_angle: u.Quantity,
 ) -> np.ndarray:
-    y = (np.arange(ny) + 0.5 - center_y) * output_scale.to_value(u.arcsec)
-    x = (np.arange(nx) + 0.5 - center_x) * output_scale.to_value(u.arcsec)
-    yy, xx = np.meshgrid(y, x, indexing="ij")
     relative_angle = (model.position_angle - pointing_angle).to_value(u.rad)
-    source_x = np.cos(relative_angle) * xx + np.sin(relative_angle) * yy
-    source_y = -np.sin(relative_angle) * xx + np.cos(relative_angle) * yy
-    source_scale = model.pixel_scale.to_value(u.arcsec)
-    coordinates = np.array(
-        [
-            source_y / source_scale + (model.data.shape[0] - 1) / 2,
-            source_x / source_scale + (model.data.shape[1] - 1) / 2,
-        ]
+    source_size = (model.pixel_scale / output_scale).to_value(u.one)
+    quarter_turn = np.pi / 2
+    turns = int(np.rint(relative_angle / quarter_turn))
+    if not np.isclose(relative_angle, turns * quarter_turn, atol=1e-12, rtol=0):
+        return _resample_rotated_spatial_image(
+            model.data, ny, nx, source_size, center_y, center_x, relative_angle
+        )
+    # Rows increase along detector +y, so a positive sky rotation uses -turns.
+    data = np.rot90(model.data, -turns)
+    weights = _flux_conserving_weights(
+        *data.shape,
+        ny,
+        nx,
+        model.pixel_scale,
+        model.pixel_scale,
+        output_scale,
+        output_scale,
+        high_offset_x=(center_x - nx / 2) * output_scale,
+        high_offset_y=(center_y - ny / 2) * output_scale,
+    ).tocsr()
+    # Convert the weights from fractions of the output area to the source area.
+    profile = weights @ data.ravel()
+    return profile.reshape(ny, nx) / source_size**2
+
+
+def _resample_rotated_spatial_image(
+    data: np.ndarray,
+    ny: int,
+    nx: int,
+    source_size: float,
+    center_y: float,
+    center_x: float,
+    angle: float,
+) -> np.ndarray:
+    """Accumulate rotated source-pixel overlaps in output pixel coordinates."""
+    cosine, sine = np.cos(angle), np.sin(angle)
+    rotation = np.array([[cosine, -sine], [sine, cosine]])
+    corners = np.array([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]])
+    corners = source_size * (corners @ rotation.T)
+    radius = source_size / 2 * (abs(cosine) + abs(sine))
+    source_y, source_x = np.nonzero(data)
+    centers = source_size * (
+        np.column_stack((source_x, source_y)) - (np.array(data.shape[::-1]) - 1) / 2
     )
-    profile = ndimage.map_coordinates(
-        model.data,
-        coordinates,
-        order=1,
-        mode="constant",
-        cval=0.0,
-    )
-    profile *= (output_scale.to_value(u.arcsec) / source_scale) ** 2
+    centers = centers @ rotation.T + np.array([center_x, center_y])
+    flux_per_area = data[source_y, source_x] / source_size**2
+    profile = np.zeros((ny, nx))
+    for (x, y), flux in zip(centers, flux_per_area, strict=True):
+        x_start = max(0, int(np.floor(x - radius)))
+        x_stop = min(nx, int(np.ceil(x + radius)))
+        y_start = max(0, int(np.floor(y - radius)))
+        y_stop = min(ny, int(np.ceil(y + radius)))
+        for row in range(y_start, y_stop):
+            for column in range(x_start, x_stop):
+                polygon = [(x - column + dx, y - row + dy) for dx, dy in corners]
+                profile[row, column] += flux * _pixel_overlap_area(polygon)
     return profile
+
+
+def _pixel_overlap_area(vertices: list[tuple[float, float]]) -> float:
+    """Clip a polygon against the sides of one unit pixel and measure its area."""
+    for axis, boundary, direction in ((0, 0, 1), (0, 1, -1), (1, 0, 1), (1, 1, -1)):
+        clipped = []
+        for start, end in zip(vertices[-1:] + vertices[:-1], vertices, strict=True):
+            start_distance = direction * (start[axis] - boundary)
+            end_distance = direction * (end[axis] - boundary)
+            if (start_distance >= 0) != (end_distance >= 0):
+                fraction = start_distance / (start_distance - end_distance)
+                clipped.append(
+                    (
+                        start[0] + fraction * (end[0] - start[0]),
+                        start[1] + fraction * (end[1] - start[1]),
+                    )
+                )
+            if end_distance >= 0:
+                clipped.append(end)
+        if len(clipped) < 3:
+            return 0.0
+        vertices = clipped
+
+    x0, y0 = vertices[0]
+    area = sum(
+        (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+        for (x1, y1), (x2, y2) in pairwise(vertices[1:])
+    )
+    return abs(area) / 2
 
 
 def _deposit(profile: np.ndarray, y: int, x: int, weight: float) -> None:
@@ -1059,6 +1125,9 @@ def _flux_conserving_weights(
     high_scale_y: u.Quantity,
     low_scale_x: u.Quantity,
     low_scale_y: u.Quantity,
+    *,
+    high_offset_x: u.Quantity = 0 * u.arcsec,
+    high_offset_y: u.Quantity = 0 * u.arcsec,
 ) -> lil_matrix:
     weights = lil_matrix((ny_low * nx_low, ny_high * nx_high), dtype=float)
     dy_high = high_scale_y.to_value(u.arcsec)
@@ -1067,6 +1136,8 @@ def _flux_conserving_weights(
     dx_low = low_scale_x.to_value(u.arcsec)
     y_high = (np.arange(ny_high) - (ny_high - 1) / 2) * dy_high
     x_high = (np.arange(nx_high) - (nx_high - 1) / 2) * dx_high
+    y_high += high_offset_y.to_value(u.arcsec)
+    x_high += high_offset_x.to_value(u.arcsec)
 
     for low_index in range(ny_low * nx_low):
         y_index = low_index // nx_low

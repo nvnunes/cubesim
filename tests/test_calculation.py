@@ -17,12 +17,14 @@ from cubesim._calculation import (
     _convolve_spatial,
     _prepare_psf,
     _resample_spatial,
+    _resample_spatial_image,
     _resample_spectrum,
     _sample_data,
     _shift_spectrum_by_velocity,
 )
 from cubesim._psf import Psf
 from cubesim._result import Signals
+from cubesim.models import SpatialImage
 
 
 def test_sample_data_uses_independent_poisson_and_read_draws() -> None:
@@ -132,6 +134,33 @@ def test_prepare_psf_preserves_center_across_padding_cropping_and_parity(
     assert center_x == pytest.approx(model_shape[1] / 2, abs=1e-3)
     assert center_y == pytest.approx(model_shape[0] / 2, abs=1e-3)
     assert prepared.sum() == pytest.approx(1.0)
+
+
+def test_source_image_resampling_splits_flux_at_subpixel_offset() -> None:
+    scale = 10 * u.mas
+    model = SpatialImage(np.ones((1, 1)), pixel_scale=scale)
+
+    profile = _resample_spatial_image(model, 5, 5, scale, 2.5, 3.0, 0 * u.deg)
+
+    expected = np.zeros((5, 5))
+    expected[2, 2:4] = 0.5
+    np.testing.assert_allclose(profile, expected, atol=1e-14)
+
+
+def test_source_image_resampling_integrates_rotated_pixel_areas() -> None:
+    scale = 10 * u.mas
+    image = np.zeros((3, 3))
+    image[1, 2] = 1
+    model = SpatialImage(
+        image, pixel_scale=np.sqrt(2) * scale, position_angle=45 * u.deg
+    )
+
+    profile = _resample_spatial_image(model, 5, 5, scale, 2.5, 2.5, 0 * u.deg)
+
+    expected = np.zeros((5, 5))
+    expected[3, 3] = 0.5
+    expected[[2, 3, 3, 4], [3, 2, 4, 3]] = 0.125
+    np.testing.assert_allclose(profile, expected, atol=1e-14)
 
 
 def test_spatial_convolution_and_detector_resampling_preserve_fractional_center() -> (

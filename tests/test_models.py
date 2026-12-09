@@ -395,6 +395,38 @@ def test_spatial_image_is_copied_normalized_and_sky_oriented(
     assert y == pytest.approx((target.high.spatial.shape[0] - 1) / 2, abs=1)
 
 
+@pytest.mark.parametrize("angle", [0, 45])
+def test_spatial_image_keeps_half_the_flux_at_an_ifu_edge(
+    instrument_data, angle
+) -> None:
+    spatial = cubesim.SpatialImage(
+        np.ones((1, 1)),
+        pixel_scale=10 * u.mas,
+        position_angle=angle * u.deg,
+    )
+
+    def signal_at(offset_y):
+        etc = _base_etc(instrument_data)
+        etc.add_target(
+            ifu_offset=(0 * u.mas, offset_y),
+            spatial=spatial,
+            spectrum=cubesim.GaussianLines(
+                wavelength=1.1 * u.micron,
+                flux=1e-17 * u.erg / (u.s * u.cm**2),
+                dispersion=40 * u.km / u.s,
+            ),
+        )
+        etc.set_psf(np.ones((1, 1)), pixel_scale=10 * u.mas)
+        etc.set_exposure(time=100 * u.s, n_target=2)
+        return etc.run().signals.target.sum().to_value(u.electron)
+
+    centered = signal_at(0 * u.mas)
+    clipped = signal_at(75 * u.mas)
+
+    assert centered > 0
+    assert clipped == pytest.approx(centered / 2)
+
+
 def test_spatial_image_fits_wcs_must_match_pixel_scale(tmp_path) -> None:
     path = tmp_path / "spatial.fits"
     header = fits.Header(

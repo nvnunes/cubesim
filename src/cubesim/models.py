@@ -118,6 +118,9 @@ class SpatialImage:
             derive it from celestial WCS.
 
     The input is copied, normalized to unit total, and stored read-only.
+    Each pixel holds a fraction of the source flux, distributed over its
+    area. Resampling integrates the overlap with the model grid before
+    applying the PSF.
     FITS input must contain a two-dimensional image and ``PIXSCALE`` in
     milliarcseconds per pixel. When present, celestial WCS supplies the
     orientation at the image center, where it must describe square,
