@@ -8,6 +8,7 @@ from typing import Any
 
 import astropy.units as u
 import numpy as np
+from ao_core.dispatch import Backend, Precision
 from astropy.coordinates import SkyCoord
 
 from cubesim._calculation import calculate
@@ -111,6 +112,9 @@ class Etc:
         The object is mutable during configuration. Each call to :meth:`run`
         returns an independent immutable result.
     """
+
+    supported_backends = (Backend.SIMPLE, Backend.CPU, Backend.MPS)
+    """Backend names accepted by :meth:`run`."""
 
     def __init__(self, instrument_data: str | Path) -> None:
         self._initialize(load_instrument(instrument_data))
@@ -576,6 +580,7 @@ class Etc:
         self,
         *,
         include_models: bool = False,
+        backend: str | None = None,
     ) -> EtcResult:
         """Run the configured forward ETC calculation.
 
@@ -583,6 +588,10 @@ class Etc:
             include_models: Include per-target high- and low-resolution model
                 components, their combined detector-resolution cube, and the
                 wavelength-grid transmission, sky, and thermal models.
+            backend: Select ``"simple"``, ``"cpu"``, or ``"mps"``.
+                The MPS backend uses float32 for the varying-velocity
+                spatial FFT and falls back to float64 CPU calculation when
+                the device is unavailable. The default is ``"cpu"``.
 
         Returns:
             An immutable result containing S/N, wavelength, signal and variance
@@ -592,6 +601,10 @@ class Etc:
 
         if not isinstance(include_models, bool):
             raise TypeError("include_models must be a Boolean value.")
+        if backend is not None and backend not in self.supported_backends:
+            raise ValueError("backend must be 'simple', 'cpu', 'mps', or None.")
+        backend = Backend.CPU if backend is None else Backend(backend)
+        precision = Precision.F32 if backend is Backend.MPS else Precision.F64
         selection, psf, exposure = self._validate_and_resolve()
         ifu_offset, ifu_center = self._resolve_ifu_position()
         ifu_angle = self._position_angle + self._ifu_position.rotation
@@ -643,6 +656,8 @@ class Etc:
             sky_subtraction=self._sky_subtraction,
             apertures=tuple(self._apertures),
             position_angle=ifu_angle,
+            backend=backend,
+            precision=precision,
         )
         sky_mask = self._sky_subtraction.mask
         if sky_mask is not None:

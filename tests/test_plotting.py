@@ -170,7 +170,7 @@ def test_psf_plot_accepts_explicit_title(result):
     plt.close(figure)
 
 
-def test_psf_plot_does_not_require_ao_core(result, monkeypatch):
+def test_psf_plot_does_not_load_ao_core_stats(result, monkeypatch):
     monkeypatch.setitem(sys.modules, "ao_core.stats", None)
 
     figure = plotting.plot_psf(result)

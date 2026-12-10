@@ -14,19 +14,19 @@ For fresh clones, create or activate a Python 3.12+ environment at `./.conda`
 with your preferred environment manager. This repo does not prescribe one
 specific manager yet.
 
-After the environment is ready, install CubeSim in editable mode with the
-`dev` and `docs` extras:
+After the environment is ready, install the sibling AO Core checkout and
+CubeSim in editable mode with the `dev` and `docs` extras. Use a version of
+AO Core that exposes the `Backend` and `Precision` enums in `ao_core.dispatch`.
 
 ```bash
-./.conda/bin/python -m pip install -e ".[dev,docs]"
+./.conda/bin/python -m pip install -e ../ao-core -e ".[dev,docs]"
 ```
 
-For PSF statistics, install AO Core from a sibling checkout. The ETC
-example notebook and PSF diagnostics tests use this optional dependency:
+On Apple Silicon, add the `mps` extra to install PyTorch for the optional
+spatial FFT backend.
 
 ```bash
-./.conda/bin/python -m pip install -e ../ao-core
-./.conda/bin/python -m pip install -e ".[dev,docs,stats]"
+./.conda/bin/python -m pip install -e ".[dev,docs,mps]"
 ```
 
 For Hybrid PSF modelling, install Hybrid AO PSF from a sibling checkout and

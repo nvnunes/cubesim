@@ -32,13 +32,19 @@ Build the public documentation and generated API reference in strict mode:
 ./.conda/bin/mkdocs build --strict
 ```
 
-The real Hybrid integration test in `tests/test_hybrid.py` runs when the
-optional `cubesim[hybrid]` extra is installed; otherwise that one test is
-skipped. The remaining Hybrid boundary tests run in the base environment.
-PSF diagnostics integration tests and execution of `example/etc.ipynb`
-require AO Core through the optional `cubesim[stats]` extra. These checks
-are skipped when AO Core is absent.
-The missing-dependency boundary test still runs in the base environment.
+The real Hybrid integration test in `tests/test_hybrid.py` runs with the
+optional `cubesim[hybrid]` extra. The remaining Hybrid boundary tests run in
+the base environment.
+
+The equivalence tests in `tests/dispatch/test_etc.py` run the same request
+through `Etc.run()` with the float64 reference and each available alternate.
+The tests check which implementations ran. The rotating-source tests include
+MPS when the optional `mps` extra and an MPS device are available.
+The tests cover point-source detector resampling and rotating Sérsic
+sources with a line near the band edge or with continuum, with and without
+halo expansion. Each dispatch declares its own comparison. The MPS test
+requires a direct comparison of the rotating cube and verifies that
+spatial resampling and detector overlap weights run on CPU.
 
 ## Completion Expectations
 
@@ -56,10 +62,10 @@ Finish with the full test suite for changes that affect:
 Prefer tests of externally visible behavior over tests coupled to internal
 structure.
 
-The full suite executes the root README quickstart and, when their optional
-dependencies are installed, every code cell in the bundled example notebooks
-from isolated temporary copies. Keep those examples runnable without relying
-on generated files or state left in the repository.
+The full suite executes the root README quickstart and every code cell in
+the bundled example notebooks from isolated temporary copies. Keep those
+examples runnable without relying on generated files or state left in the
+repository.
 
 Preserve science-visible behavior unless a change is explicitly intended and
 documented.

@@ -7,9 +7,11 @@ from pathlib import Path
 import astropy.units as u
 import numpy as np
 import pytest
+from ao_core.dispatch import Backend, Precision
 from astropy.coordinates import SkyCoord
 
 import cubesim
+from cubesim import _calculation
 
 
 def test_package_exposes_etc_entrypoint(instrument_data) -> None:
@@ -18,6 +20,46 @@ def test_package_exposes_etc_entrypoint(instrument_data) -> None:
     assert etc is not None
     assert not hasattr(cubesim, "EtcOptions")
     assert not hasattr(cubesim, "compute")
+
+
+def test_supported_backends_use_ao_core_enum(instrument_data) -> None:
+    expected = (Backend.SIMPLE, Backend.CPU, Backend.MPS)
+    assert all(
+        actual is member
+        for actual, member in zip(cubesim.Etc.supported_backends, expected, strict=True)
+    )
+
+    etc = _configured_etc(instrument_data)
+    np.testing.assert_array_equal(
+        etc.run(backend=Backend.SIMPLE).snr, etc.run(backend="simple").snr
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected", "precision"),
+    [
+        (None, Backend.CPU, Precision.F64),
+        ("simple", Backend.SIMPLE, Precision.F64),
+        (Backend.MPS, Backend.MPS, Precision.F32),
+    ],
+)
+def test_run_passes_resolved_backend_and_precision_to_dispatch(
+    instrument_data, monkeypatch, requested, expected, precision
+) -> None:
+    etc = _configured_etc(instrument_data)
+    dispatch = _calculation.dispatch
+    calls = []
+
+    def record_dispatch(name, backend, precision, *args, **kwargs):
+        calls.append((backend, precision))
+        return dispatch(name, backend, precision, *args, **kwargs)
+
+    monkeypatch.setattr(_calculation, "dispatch", record_dispatch)
+    etc.run(backend=requested)
+
+    ((resolved_backend, resolved_precision),) = calls
+    assert resolved_backend is expected
+    assert resolved_precision is precision
 
 
 def test_run_requires_resolved_calculation_state(instrument_data) -> None:

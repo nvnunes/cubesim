@@ -28,18 +28,12 @@ per pixel; NPY and in-memory inputs require an explicit angular pixel scale.
 
 ## Installation
 
-CubeSim is not published on PyPI. Install it from this checkout:
+Install CubeSim and AO Core from sibling checkouts. CubeSim requires an AO Core
+build with the `Backend` enum in `ao_core.dispatch`.
+[AO Core source](https://github.com/nvnunes/ao-core)
 
 ```bash
-python -m pip install .
-```
-
-For PSF statistics, install [AO Core](https://github.com/nvnunes/ao-core)
-from a sibling checkout and enable the `stats` extra:
-
-```bash
-python -m pip install -e ../ao-core
-python -m pip install '.[stats]'
+python -m pip install -e ../ao-core .
 ```
 
 For Hybrid PSF modelling, install Hybrid AO PSF from a sibling checkout and
@@ -128,8 +122,7 @@ demonstrate and validate cubesim, not to predict GIRMOS or another real
 instrument.
 
 The source checkout also includes an [ETC calculation notebook](example/etc.ipynb)
-(requires `cubesim[stats]` for its PSF measurements) and a
-[sampling notebook](example/sampling.ipynb).
+and a [sampling notebook](example/sampling.ipynb).
 
 ## Documentation
 
@@ -150,7 +143,7 @@ with your preferred environment manager, then install the package in editable
 mode with the `dev` and `docs` extras:
 
 ```bash
-./.conda/bin/python -m pip install -e ".[dev,docs]"
+./.conda/bin/python -m pip install -e ../ao-core -e ".[dev,docs]"
 ```
 
 After the editable install is current, run the test suite and strict docs build

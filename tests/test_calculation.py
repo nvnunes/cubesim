@@ -7,14 +7,20 @@ from types import SimpleNamespace
 import astropy.units as u
 import numpy as np
 import pytest
+from ao_core.dispatch import Backend, Precision
 from scipy import ndimage
 from scipy.signal import fftconvolve
+from scipy.sparse import eye
 
+import cubesim
+from cubesim import _calculation
 from cubesim._calculation import (
     SpectralGrid,
     _assemble_varying_velocity_cube,
     _centered_bounds,
     _convolve_spatial,
+    _create_spatial_high,
+    _masked_sum,
     _prepare_psf,
     _resample_spatial,
     _resample_spatial_image,
@@ -25,6 +31,20 @@ from cubesim._calculation import (
 from cubesim._psf import Psf
 from cubesim._result import Signals
 from cubesim.models import SpatialImage
+
+
+@pytest.mark.parametrize("axis", [(0, 1), 2], ids=["spectrum", "map"])
+def test_masked_sum_matches_zero_filled_reduction(axis) -> None:
+    values = np.arange(24, dtype=float).reshape(2, 3, 4) * u.electron**2
+    mask = np.zeros(values.shape, dtype=bool)
+    mask[0, 1, 1:3] = True
+    mask[1, 2, 1] = True
+    expected = np.where(mask, values.value, 0.0).sum(axis=axis)
+
+    result = _masked_sum(values, mask, axis=axis)
+
+    assert result.unit == values.unit
+    np.testing.assert_array_equal(result.value, expected)
 
 
 def test_sample_data_uses_independent_poisson_and_read_draws() -> None:
@@ -163,6 +183,39 @@ def test_source_image_resampling_integrates_rotated_pixel_areas() -> None:
     np.testing.assert_allclose(profile, expected, atol=1e-14)
 
 
+@pytest.mark.parametrize(
+    "spatial",
+    [
+        cubesim.Gaussian(fwhm=70 * u.mas, axis_ratio=0.6, position_angle=45 * u.deg),
+        cubesim.Sersic(
+            effective_radius=70 * u.mas,
+            index=2.5,
+            axis_ratio=0.6,
+            position_angle=45 * u.deg,
+        ),
+    ],
+    ids=["gaussian", "sersic"],
+)
+def test_analytic_spatial_profile_matches_dense_grid(spatial, monkeypatch) -> None:
+    selection = SimpleNamespace(
+        scale=SimpleNamespace(spaxels_y=3, spaxels_x=4, spaxel_scale=50 * u.mas)
+    )
+    target = SimpleNamespace(spatial=spatial, position=(12.5 * u.mas, -8.5 * u.mas))
+    pixel_scale = 8.812 * u.mas
+    pointing_angle = 17 * u.deg
+    profile = _create_spatial_high(selection, target, pixel_scale, pointing_angle)
+
+    meshgrid = np.meshgrid
+
+    def dense_meshgrid(*axes, indexing, sparse):
+        return meshgrid(*axes, indexing=indexing, sparse=False)
+
+    monkeypatch.setattr(np, "meshgrid", dense_meshgrid)
+    dense = _create_spatial_high(selection, target, pixel_scale, pointing_angle)
+
+    np.testing.assert_array_equal(profile, dense)
+
+
 def test_spatial_convolution_and_detector_resampling_preserve_fractional_center() -> (
     None
 ):
@@ -179,12 +232,24 @@ def test_spatial_convolution_and_detector_resampling_preserve_fractional_center(
             spaxel_scale=50 * u.mas,
         )
     )
-    detector, _ = _resample_spatial(convolved, 10 * u.mas, selection)
+    detector, _ = _resample_spatial(
+        convolved, 10 * u.mas, selection, backend=Backend.CPU, precision=Precision.F64
+    )
 
     assert _pixel_center_centroid(convolved) == pytest.approx((13.0, 10.0))
     assert _pixel_center_centroid(detector) == pytest.approx((2.5, 2.0))
     assert convolved.sum() == pytest.approx(1.0)
     assert detector.sum() == pytest.approx(1.0)
+
+
+def test_spatial_fft_crop_matches_full_convolution_with_mixed_parity() -> None:
+    rng = np.random.default_rng(42)
+    cube = rng.random((5, 8, 3))
+    kernel = rng.random((8, 5))
+    convolve = _calculation._spatial_fft_convolver(kernel, cube.shape[:2])
+    expected = fftconvolve(cube, kernel[:, :, None], mode="same", axes=(0, 1))
+
+    np.testing.assert_allclose(convolve(cube), expected, rtol=1e-14, atol=1e-14)
 
 
 def test_doppler_shift_matches_independent_interpolation_and_conserves_flux() -> None:
@@ -218,6 +283,33 @@ def test_doppler_shift_matches_independent_interpolation_and_conserves_flux() ->
     assert np.allclose(integrals.value, spectrum.sum().value, rtol=3e-6)
     centroids = (actual * wavelength[None, None, :]).sum(axis=2) / actual.sum(axis=2)
     assert centroids[0, 0] < centroids[0, 1] < centroids[0, 2]
+
+
+def test_doppler_shift_matches_previous_linear_interpolation() -> None:
+    wavelength = np.linspace(0.9375, 1.0625, 2049) * u.micron
+    spectrum = np.exp(-0.5 * ((wavelength.to_value(u.micron) - 1.0) / 0.02) ** 2) * u.J
+    velocity = np.array([[-180.0, 0.0, 220.0]]) * u.km / u.s
+    actual = _shift_spectrum_by_velocity(wavelength, spectrum, velocity, wavelength)
+
+    factor = 1 + velocity.to_value(u.km / u.s)[:, :, None] / 299792.458
+    samples = wavelength.to_value(u.micron)
+    step = samples[1] - samples[0]
+    index = (samples[None, None, :] / factor - samples[0]) / step
+    valid = (index >= 0) & (index <= spectrum.size - 1)
+    lower = np.clip(np.floor(index).astype(np.int64), 0, spectrum.size - 2)
+    fraction = index - lower
+    values = spectrum.value
+    expected = (1 - fraction) * values[lower] + fraction * values[lower + 1]
+    expected = np.where(valid, expected / factor, 0.0)
+
+    assert actual.unit == spectrum.unit
+    np.testing.assert_allclose(actual.value, expected, rtol=1e-14, atol=1e-15)
+    np.testing.assert_allclose(
+        actual.value.sum(axis=2) * step, expected.sum(axis=2) * step, rtol=1e-14
+    )
+    np.testing.assert_array_equal(actual.value[0, 1, [0, -1]], values[[0, -1]])
+    assert actual.value[0, 0, -1] == 0
+    assert actual.value[0, 2, 0] == 0
 
 
 def test_varying_velocity_operator_matches_independent_small_array() -> None:
@@ -257,6 +349,7 @@ def test_varying_velocity_operator_matches_independent_small_array() -> None:
         ]
     )
     sampled_psf = Psf(psf, 1 * u.arcsec, None)
+    weights = eye(spatial.size, format="csr")
 
     actual = _assemble_varying_velocity_cube(
         selection,
@@ -266,6 +359,7 @@ def test_varying_velocity_operator_matches_independent_small_array() -> None:
         spectrum,
         velocity,
         sampled_psf,
+        weights,
     )
 
     intrinsic = np.zeros((3, 3, len(high_wavelength)))
@@ -316,6 +410,7 @@ def test_varying_velocity_operator_matches_independent_small_array() -> None:
         spectrum,
         np.zeros((3, 3)) * u.km / u.s,
         sampled_psf,
+        weights,
     ).value
     detector_shifted = np.zeros_like(unshifted)
     for y in range(3):

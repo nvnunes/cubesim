@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from itertools import pairwise
 from typing import Any
 
 import astropy.units as u
 import numpy as np
+from ao_core.dispatch import Backend, Equivalence, Precision, dispatch
 from astropy.modeling.models import Sersic2D
 from scipy import ndimage
+from scipy.fft import fft, ifft, irfft, next_fast_len, rfft, rfftn
 from scipy.interpolate import interp1d
 from scipy.signal import fftconvolve
-from scipy.sparse import lil_matrix
+from scipy.sparse import csr_matrix, kron, lil_matrix
 from scipy.special import gammaincinv, gammaln
 
 from cubesim._instrument import InstrumentDefinition, InstrumentSelection
@@ -54,6 +58,10 @@ _FWHM_TO_SIGMA = 1 / _SIGMA_TO_FWHM
 _MODEL_UNIT = u.erg / (u.s * u.cm**2 * u.arcsec**2 * u.m)
 _LSF_MARGIN_SIGMA = 8
 _VELOCITY_CHUNK_ELEMENTS = 4_000_000
+_MPS_VELOCITY_CHUNK_ELEMENTS = 16_000_000
+_MPS_VELOCITY_CHUNK_CHANNELS = 16
+
+type _SpatialConvolver = Callable[[np.ndarray], np.ndarray]
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,12 +96,16 @@ def calculate(
     sky_subtraction: Any,
     apertures: tuple[Any, ...],
     position_angle: u.Quantity,
+    backend: Backend,
+    precision: Precision,
 ) -> CalculationOutput:
     """Execute one resolved calculation without mutating caller-owned state."""
 
     grid = _build_spectral_grid(selection)
     target_models = tuple(
-        _create_target_models(selection, grid, target, psf, position_angle)
+        _create_target_models(
+            selection, grid, target, psf, position_angle, backend, precision
+        )
         for target in targets
     )
     combined = sum(
@@ -222,6 +234,8 @@ def _create_target_models(
     target: Any,
     psf: Psf | None,
     position_angle: u.Quantity,
+    backend: Backend,
+    precision: Precision,
 ) -> _TargetCalculation:
     if isinstance(target.velocity, (RotatingDisk, VelocityField)):
         return _create_varying_velocity_target_models(
@@ -230,6 +244,8 @@ def _create_target_models(
             target,
             psf,
             position_angle,
+            backend,
+            precision,
         )
 
     spectrum = target.spectrum
@@ -277,6 +293,8 @@ def _create_target_models(
             spatial_convolved,
             psf.pixel_scale,
             selection,
+            backend=backend,
+            precision=precision,
         )
 
     velocity_high = None
@@ -315,12 +333,15 @@ def _create_varying_velocity_target_models(
     target: Any,
     psf: Psf | None,
     position_angle: u.Quantity,
+    backend: Backend,
+    precision: Precision,
 ) -> _TargetCalculation:
     uniform = isinstance(target.spatial, Uniform)
-    pixel_omega = _pixel_omega(selection.scale.spaxel_scale)
+    scale = selection.scale
+    pixel_omega = _pixel_omega(scale.spaxel_scale)
     if uniform:
-        shape = (selection.scale.spaxels_y, selection.scale.spaxels_x)
-        high_scale = selection.scale.spaxel_scale
+        shape = (scale.spaxels_y, scale.spaxels_x)
+        high_scale = scale.spaxel_scale
         spatial_high = np.ones(shape)
         spatial_convolved = None
         spatial_low = np.ones(shape)
@@ -339,6 +360,8 @@ def _create_varying_velocity_target_models(
             spatial_convolved,
             high_scale,
             selection,
+            backend=backend,
+            precision=precision,
         )
 
     velocity_high = _create_velocity_high(
@@ -347,14 +370,28 @@ def _create_varying_velocity_target_models(
         high_scale,
         position_angle,
     )
+    weights = None
     if uniform:
         velocity_low = u.Quantity(velocity_high, copy=True)
     else:
-        velocity_low = _resample_velocity(
-            velocity_high,
+        weights = dispatch(
+            "detector_overlap_weights",
+            backend,
+            precision,
+            {
+                (Backend.SIMPLE, Precision.F64): _detector_overlap_weights_simple,
+                (Backend.CPU, Precision.F64): _detector_overlap_weights_cpu,
+            },
+            spatial_high.shape,
             high_scale,
-            selection,
-        )
+            (scale.spaxels_y, scale.spaxels_x),
+            scale.spaxel_scale,
+            fallbacks={(Backend.MPS, Precision.F32): (Backend.CPU, Precision.F64)},
+            equivalence=Equivalence(
+                summarize=_detector_overlap_summary, atol=1e-14, rtol=1e-12
+            ),
+        ).tocsr()
+        velocity_low = _resample_velocity(velocity_high, weights, selection)
     velocity_grid = _extend_grid_for_velocity(grid, velocity_high)
     if isinstance(target.spectrum, GaussianLines):
         spectrum_high = _create_spectrum_high(
@@ -378,7 +415,15 @@ def _create_varying_velocity_target_models(
         spectrum_convolved,
         discard_outside=True,
     )
-    combined = _assemble_varying_velocity_cube(
+    combined = dispatch(
+        "varying_velocity_cube",
+        backend,
+        precision,
+        {
+            (Backend.SIMPLE, Precision.F64): _assemble_varying_velocity_cube,
+            (Backend.CPU, Precision.F64): _assemble_varying_velocity_cube_cpu,
+            (Backend.MPS, Precision.F32): _assemble_varying_velocity_cube_mps,
+        },
         selection,
         velocity_grid,
         spatial_high,
@@ -386,6 +431,16 @@ def _create_varying_velocity_target_models(
         spectrum_high,
         velocity_high,
         None if uniform else psf,
+        weights,
+        fallbacks={(Backend.MPS, Precision.F32): (Backend.CPU, Precision.F64)},
+        equivalence=Equivalence(
+            summarize=_varying_velocity_summary,
+            atol=1e-14,
+            rtol={
+                (Backend.CPU, Precision.F64): 1e-12,
+                (Backend.MPS, Precision.F32): 1e-5,
+            },
+        ),
     )
     models = TargetModels(
         high=ModelGrid(
@@ -529,23 +584,12 @@ def _resample_velocity_field(
 
 def _resample_velocity(
     velocity: u.Quantity,
-    pixel_scale: u.Quantity,
+    weights: csr_matrix,
     selection: InstrumentSelection,
 ) -> u.Quantity:
-    ny_high, nx_high = velocity.shape
     scale = selection.scale
-    weights = _flux_conserving_weights(
-        ny_high,
-        nx_high,
-        scale.spaxels_y,
-        scale.spaxels_x,
-        pixel_scale,
-        pixel_scale,
-        scale.spaxel_scale,
-        scale.spaxel_scale,
-    ).tocsr()
     numerator = weights @ velocity.to_value(u.km / u.s).reshape(-1, 1)
-    denominator = weights @ np.ones((ny_high * nx_high, 1))
+    denominator = weights @ np.ones((velocity.size, 1))
     values = np.divide(
         numerator,
         denominator,
@@ -553,6 +597,13 @@ def _resample_velocity(
         where=denominator > 0,
     )
     return values.reshape(scale.spaxels_y, scale.spaxels_x) * u.km / u.s
+
+
+def _varying_velocity_summary(cube: u.Quantity) -> np.ndarray:
+    values = cube.value
+    return np.concatenate(
+        (values.sum(axis=(0, 1)), values.sum(axis=2).ravel(), values.max(axis=(0, 1)))
+    )
 
 
 def _assemble_varying_velocity_cube(
@@ -563,48 +614,186 @@ def _assemble_varying_velocity_cube(
     spectrum: u.Quantity,
     velocity: u.Quantity,
     psf: Psf | None,
+    weights: csr_matrix | None,
+) -> u.Quantity:
+    convolve = None
+    chunk_size = _velocity_chunk_size(spatial.shape)
+    if psf is not None:
+        kernel = _prepare_psf(psf, *spatial.shape)
+        convolve = partial(
+            fftconvolve, in2=kernel[:, :, None], mode="same", axes=(0, 1)
+        )
+        if psf.halo is not None:
+            chunk_size = _velocity_chunk_size(spatial.shape, kernel.shape)
+
+    return _assemble_velocity_channels(
+        selection,
+        grid,
+        spatial,
+        pixel_scale,
+        spectrum,
+        velocity,
+        weights,
+        convolve=convolve,
+        chunk_size=chunk_size,
+    )
+
+
+def _assemble_varying_velocity_cube_cpu(
+    selection: InstrumentSelection,
+    grid: SpectralGrid,
+    spatial: np.ndarray,
+    pixel_scale: u.Quantity,
+    spectrum: u.Quantity,
+    velocity: u.Quantity,
+    psf: Psf | None,
+    weights: csr_matrix | None,
+) -> u.Quantity:
+    channel_range = _velocity_channel_range(grid, spectrum, velocity)
+    convolve = None
+    chunk_size = _velocity_chunk_size(spatial.shape)
+    if psf is not None and (
+        channel_range is None or channel_range[0] < channel_range[1]
+    ):
+        kernel = _prepare_psf(psf, *spatial.shape)
+        convolve = _spatial_fft_convolver(kernel, spatial.shape)
+        if psf.halo is not None:
+            chunk_size = _velocity_chunk_size(spatial.shape, kernel.shape)
+
+    return _assemble_velocity_channels(
+        selection,
+        grid,
+        spatial,
+        pixel_scale,
+        spectrum,
+        velocity,
+        weights,
+        channel_range=channel_range,
+        convolve=convolve,
+        chunk_size=chunk_size,
+    )
+
+
+def _assemble_varying_velocity_cube_mps(
+    selection: InstrumentSelection,
+    grid: SpectralGrid,
+    spatial: np.ndarray,
+    pixel_scale: u.Quantity,
+    spectrum: u.Quantity,
+    velocity: u.Quantity,
+    psf: Psf | None,
+    weights: csr_matrix | None,
+) -> u.Quantity:
+    # Uniform sources already use the detector grid, so the CPU builds the cube directly.
+    if psf is None:
+        return _assemble_varying_velocity_cube_cpu(
+            selection, grid, spatial, pixel_scale, spectrum, velocity, psf, weights
+        )
+
+    channel_range = _velocity_channel_range(grid, spectrum, velocity)
+    convolve = None
+    chunk_size = _velocity_chunk_size(spatial.shape)
+    if channel_range is None or channel_range[0] < channel_range[1]:
+        kernel = _prepare_psf(psf, *spatial.shape)
+        fft_y, fft_x = _spatial_fft_shape(kernel.shape, spatial.shape)
+        convolve = _spatial_fft_convolver_mps(kernel, spatial.shape, (fft_y, fft_x))
+        chunk_size = _MPS_VELOCITY_CHUNK_ELEMENTS // (fft_y * fft_x)
+        chunk_size = max(1, min(_MPS_VELOCITY_CHUNK_CHANNELS, chunk_size))
+
+    return _assemble_velocity_channels(
+        selection,
+        grid,
+        spatial,
+        pixel_scale,
+        spectrum,
+        velocity,
+        weights,
+        channel_range=channel_range,
+        convolve=convolve,
+        chunk_size=chunk_size,
+    )
+
+
+def _velocity_channel_range(
+    grid: SpectralGrid, spectrum: u.Quantity, velocity: u.Quantity
+) -> tuple[int, int] | None:
+    support = np.flatnonzero(spectrum.value)
+    if support.size == 0:
+        return 0, 0
+    if support.size == spectrum.size:
+        return None
+
+    wavelength = grid.high_wavelength.to_value(u.micron)
+    step = wavelength[1] - wavelength[0]
+    speed = velocity.to_value(u.km / u.s)
+    light_speed = _C.to_value(u.km / u.s)
+    factor_min = 1 + speed.min() / light_speed
+    factor_max = 1 + speed.max() / light_speed
+    if factor_min <= 0:
+        raise ValueError("Velocity produces a non-positive Doppler factor.")
+    index_at_min = (wavelength / factor_min - wavelength[0]) / step
+    index_at_max = (wavelength / factor_max - wavelength[0]) / step
+    # Bound the interpolation coordinates over every spaxel. Linear
+    # interpolation can reach a nonzero value from an adjacent sample.
+    lower_index = np.minimum(index_at_min, index_at_max)
+    upper_index = np.maximum(index_at_min, index_at_max)
+    first = np.searchsorted(upper_index, support[0] - 1, side="left")
+    last = np.searchsorted(lower_index, support[-1] + 1, side="right")
+    return int(first), int(last)
+
+
+def _velocity_chunk_size(
+    shape: tuple[int, int], kernel_shape: tuple[int, int] | None = None
+) -> int:
+    ny, nx = shape
+    if kernel_shape is not None:
+        ky, kx = kernel_shape
+        ny += ky - 1
+        nx += kx - 1
+    return max(1, _VELOCITY_CHUNK_ELEMENTS // (ny * nx))
+
+
+def _assemble_velocity_channels(
+    selection: InstrumentSelection,
+    grid: SpectralGrid,
+    spatial: np.ndarray,
+    pixel_scale: u.Quantity,
+    spectrum: u.Quantity,
+    velocity: u.Quantity,
+    weights: csr_matrix | None,
+    *,
+    convolve: _SpatialConvolver | None,
+    chunk_size: int,
+    channel_range: tuple[int, int] | None = None,
 ) -> u.Quantity:
     ny, nx = spatial.shape
     scale = selection.scale
-    output = np.empty(
-        (scale.spaxels_y, scale.spaxels_x, len(grid.high_wavelength)),
-        dtype=float,
-    )
-    if psf is None:
-        kernel = None
-        weights = None
-        area_factor = 1.0
+    shape = (scale.spaxels_y, scale.spaxels_x, len(grid.high_wavelength))
+    if channel_range is None:
+        first, last = 0, len(grid.high_wavelength)
+        output = np.empty(shape, dtype=float)
     else:
-        kernel = _prepare_psf(psf, ny, nx)[:, :, None]
-        weights = _flux_conserving_weights(
-            ny,
-            nx,
-            scale.spaxels_y,
-            scale.spaxels_x,
-            pixel_scale,
-            pixel_scale,
-            scale.spaxel_scale,
-            scale.spaxel_scale,
-        ).tocsr()
+        first, last = channel_range
+        output = np.zeros(shape, dtype=float)
+    area_factor = 1.0
+    if convolve is not None:
         area_factor = (
             scale.spaxel_scale.to_value(u.arcsec) ** 2
             / pixel_scale.to_value(u.arcsec) ** 2
         )
-    plane_size = ny * nx
-    if psf is not None and psf.halo is not None:
-        plane_size = (ny + kernel.shape[0] - 1) * (nx + kernel.shape[1] - 1)
-    chunk_size = max(1, _VELOCITY_CHUNK_ELEMENTS // plane_size)
-    for start in range(0, len(grid.high_wavelength), chunk_size):
-        stop = min(start + chunk_size, len(grid.high_wavelength))
+    for start in range(first, last, chunk_size):
+        stop = min(start + chunk_size, last)
         shifted = _shift_spectrum_by_velocity(
             grid.high_wavelength,
             spectrum,
             velocity,
             grid.high_wavelength[start:stop],
         )
+        if channel_range is not None and not np.any(shifted.value):
+            continue
         cube = spatial[:, :, None] * shifted.value
-        if kernel is not None:
-            cube = fftconvolve(cube, kernel, mode="same", axes=(0, 1))
+        if convolve is not None:
+            cube = convolve(cube)
             cube = weights @ cube.reshape(ny * nx, stop - start)
             cube = cube.reshape(scale.spaxels_y, scale.spaxels_x, stop - start)
             cube *= area_factor
@@ -637,17 +826,21 @@ def _shift_spectrum_by_velocity(
     factor = 1 + velocity.to_value(u.km / u.s)[:, :, None] / _C.to_value(u.km / u.s)
     if np.any(factor <= 0):
         raise ValueError("Velocity produces a non-positive Doppler factor.")
-    source_coordinate = output_wavelength.to_value(u.micron)[None, None, :] / factor
+
     first = source_wavelength[0].to_value(u.micron)
     step = (source_wavelength[1] - source_wavelength[0]).to_value(u.micron)
-    index = (source_coordinate - first) / step
-    valid = (index >= 0) & (index <= len(source_wavelength) - 1)
-    lower = np.floor(index).astype(np.int64)
-    lower = np.clip(lower, 0, len(source_wavelength) - 2)
-    fraction = index - lower
-    values = source_spectrum.value
-    shifted = (1 - fraction) * values[lower] + fraction * values[lower + 1]
-    shifted = np.where(valid, shifted / factor, 0.0)
+    index = output_wavelength.to_value(u.micron)[None, None, :] / factor
+    index -= first
+    index /= step
+
+    shifted = np.interp(
+        index,
+        np.arange(source_spectrum.size),
+        source_spectrum.value,
+        left=0.0,
+        right=0.0,
+    )
+    shifted /= factor
     return shifted * source_spectrum.unit
 
 
@@ -863,7 +1056,7 @@ def _create_spatial_high(
     y = (
         (np.arange(ny * subsample) + 0.5) / subsample - center_y
     ) * pixel_scale.to_value(u.arcsec)
-    yy, xx = np.meshgrid(y, x, indexing="ij")
+    yy, xx = np.meshgrid(y, x, indexing="ij", sparse=True)
     angle = _sky_angle_to_array(target.spatial.position_angle, pointing_angle)
     theta = angle.to_value(u.rad)
     if isinstance(target.spatial, Gaussian):
@@ -1034,6 +1227,75 @@ def _convolve_spatial(profile: np.ndarray, psf: Psf) -> np.ndarray:
     return fftconvolve(profile, kernel, mode="same")
 
 
+def _spatial_fft_convolver(
+    kernel: np.ndarray, shape: tuple[int, int]
+) -> _SpatialConvolver:
+    """Reuse a PSF transform for chunks with the same spatial shape."""
+    ny, nx = shape
+    ky, kx = kernel.shape
+    fft_y, fft_x = _spatial_fft_shape(kernel.shape, shape)
+    kernel_fft = rfftn(kernel, s=(fft_y, fft_x), axes=(0, 1))
+    # Match the center crop used by fftconvolve(mode="same").
+    start_y, start_x = (ky - 1) // 2, (kx - 1) // 2
+
+    def convolve(cube: np.ndarray) -> np.ndarray:
+        # Pad Y after transforming X and crop Y before inverting X.
+        spectrum = rfft(cube, n=fft_x, axis=1)
+        spectrum = fft(spectrum, n=fft_y, axis=0)
+        spectrum *= kernel_fft[:, :, None]
+        blurred_y = ifft(spectrum, axis=0, overwrite_x=True)
+        blurred = irfft(blurred_y[start_y : start_y + ny], n=fft_x, axis=1)
+        return blurred[:, start_x : start_x + nx].copy()
+
+    return convolve
+
+
+def _spatial_fft_convolver_mps(
+    kernel: np.ndarray, shape: tuple[int, int], fft_shape: tuple[int, int]
+) -> _SpatialConvolver:
+    import torch
+
+    ny, nx = shape
+    ky, kx = kernel.shape
+    start_y, start_x = (ky - 1) // 2, (kx - 1) // 2
+    stamp = torch.from_numpy(kernel.astype(np.float32)).to("mps")
+    kernel_fft = torch.fft.rfft2(stamp, s=fft_shape)
+
+    def convolve(cube: np.ndarray) -> np.ndarray:
+        # Scale before casting so physical flux units fit the FFT's float32 range.
+        amplitude = np.max(np.abs(cube))
+        if amplitude == 0:
+            return cube
+        planes = np.moveaxis(cube, -1, 0)
+        scaled = np.divide(
+            planes, amplitude, out=np.empty(planes.shape, dtype=np.float32)
+        )
+        spectrum = torch.fft.rfft2(torch.from_numpy(scaled).to("mps"), s=fft_shape)
+        spectrum *= kernel_fft
+        blurred = torch.fft.irfft2(spectrum, s=fft_shape)
+        cropped = blurred[:, start_y : start_y + ny, start_x : start_x + nx]
+        output = np.ascontiguousarray(
+            np.moveaxis(cropped.cpu().numpy(), 0, -1), dtype=float
+        )
+        output *= amplitude
+        return output
+
+    return convolve
+
+
+def _spatial_fft_shape(
+    kernel_shape: tuple[int, int], shape: tuple[int, int]
+) -> tuple[int, int]:
+    ny, nx = shape
+    ky, kx = kernel_shape
+    # The FFT must hold both inputs. The last (k - 1) // 2 samples of the
+    # full convolution can wrap into the discarded leading samples.
+    return (
+        next_fast_len(max(ky, ny + ky // 2), real=True),
+        next_fast_len(max(kx, nx + kx // 2), real=True),
+    )
+
+
 def _prepare_psf(psf: Psf, ny: int, nx: int) -> np.ndarray:
     if psf.halo is not None:
         # Include every pixel separation between the modeled source and IFU.
@@ -1093,27 +1355,109 @@ def _resample_spatial(
     profile: np.ndarray,
     pixel_scale: u.Quantity,
     selection: InstrumentSelection,
+    *,
+    backend: Backend,
+    precision: Precision,
 ) -> tuple[np.ndarray, float]:
-    ny_high, nx_high = profile.shape
     scale = selection.scale
-    weights = _flux_conserving_weights(
-        ny_high,
-        nx_high,
-        scale.spaxels_y,
-        scale.spaxels_x,
+    shape = (scale.spaxels_y, scale.spaxels_x)
+    low = dispatch(
+        "resample_spatial",
+        backend,
+        precision,
+        {
+            (Backend.SIMPLE, Precision.F64): _resample_spatial_simple,
+            (Backend.CPU, Precision.F64): _resample_spatial_cpu,
+        },
+        profile,
         pixel_scale,
-        pixel_scale,
+        shape,
         scale.spaxel_scale,
-        scale.spaxel_scale,
+        fallbacks={(Backend.MPS, Precision.F32): (Backend.CPU, Precision.F64)},
+        equivalence=Equivalence(summarize=np.copy, atol=1e-14, rtol=1e-12),
     )
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        low = np.matmul(weights.toarray(), profile.reshape(-1, 1))
-    low = low.reshape(scale.spaxels_y, scale.spaxels_x)
     area_factor = (
         scale.spaxel_scale.to_value(u.arcsec) ** 2 / pixel_scale.to_value(u.arcsec) ** 2
     )
     low *= area_factor
     return low, area_factor
+
+
+def _resample_spatial_simple(
+    profile: np.ndarray,
+    pixel_scale: u.Quantity,
+    shape: tuple[int, int],
+    spaxel_scale: u.Quantity,
+) -> np.ndarray:
+    weights = _detector_overlap_weights_simple(
+        profile.shape, pixel_scale, shape, spaxel_scale
+    )
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        low = np.matmul(weights.toarray(), profile.reshape(-1, 1))
+    return low.reshape(shape)
+
+
+def _resample_spatial_cpu(
+    profile: np.ndarray,
+    pixel_scale: u.Quantity,
+    shape: tuple[int, int],
+    spaxel_scale: u.Quantity,
+) -> np.ndarray:
+    weights = _detector_overlap_weights_cpu(
+        profile.shape, pixel_scale, shape, spaxel_scale
+    )
+    return (weights @ profile.ravel()).reshape(shape)
+
+
+def _detector_overlap_weights_simple(
+    input_shape: tuple[int, int],
+    pixel_scale: u.Quantity,
+    output_shape: tuple[int, int],
+    spaxel_scale: u.Quantity,
+) -> lil_matrix:
+    return _flux_conserving_weights(
+        *input_shape,
+        *output_shape,
+        pixel_scale,
+        pixel_scale,
+        spaxel_scale,
+        spaxel_scale,
+    )
+
+
+def _detector_overlap_weights_cpu(
+    input_shape: tuple[int, int],
+    pixel_scale: u.Quantity,
+    output_shape: tuple[int, int],
+    spaxel_scale: u.Quantity,
+) -> csr_matrix:
+    ny, nx = input_shape
+    y = _axis_overlap_weights(ny, output_shape[0], pixel_scale, spaxel_scale)
+    x = _axis_overlap_weights(nx, output_shape[1], pixel_scale, spaxel_scale)
+    # Each rectangle's overlap is the product of its y and x overlaps.
+    # The Kronecker product uses the same row-major [y, x] indexing as the image.
+    return kron(y, x, format="csr")
+
+
+def _detector_overlap_summary(weights: lil_matrix | csr_matrix) -> np.ndarray:
+    input_totals = np.asarray(weights.sum(axis=0)).ravel()
+    output_totals = np.asarray(weights.sum(axis=1)).ravel()
+    return np.concatenate((input_totals, output_totals))
+
+
+def _axis_overlap_weights(
+    input_count: int,
+    output_count: int,
+    input_scale: u.Quantity,
+    output_scale: u.Quantity,
+) -> csr_matrix:
+    input_width = input_scale.to_value(u.arcsec)
+    output_width = output_scale.to_value(u.arcsec)
+    centers = (np.arange(input_count) - (input_count - 1) / 2) * input_width
+    output_left = (np.arange(output_count) - output_count / 2)[:, None] * output_width
+    left = np.maximum(output_left, centers - input_width / 2)
+    right = np.minimum(output_left + output_width, centers + input_width / 2)
+    return csr_matrix(np.maximum(0, right - left) / output_width)
 
 
 def _flux_conserving_weights(
@@ -1639,7 +1983,7 @@ def _masked_sum(
     *,
     axis: int | tuple[int, ...],
 ) -> u.Quantity:
-    return np.where(mask, values.value, 0.0).sum(axis=axis) * values.unit
+    return np.sum(values.value, axis=axis, where=mask) * values.unit
 
 
 def _projected_snr(

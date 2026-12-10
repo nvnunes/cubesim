@@ -42,7 +42,7 @@ def psf_stats(psf: PsfResult, *, ee_apertures: u.Quantity) -> PsfStats:
 
     ``psf`` is the structured ``result.psf`` from an ETC calculation.
     ``ee_apertures`` is a nonempty one-dimensional angular Quantity of full
-    square-aperture widths. The optional ``cubesim[stats]`` extra is required.
+    square-aperture widths.
     Strehl is unavailable for a direct PSF without modelling wavelength and
     telescope pupil metadata.
     """
@@ -54,15 +54,7 @@ def psf_stats(psf: PsfResult, *, ee_apertures: u.Quantity) -> PsfStats:
     if ee_apertures.ndim != 1:
         raise ValueError("ee_apertures must be one-dimensional.")
 
-    try:
-        from ao_core.stats import PsfMetadata, compute_psf_stats
-    except ImportError as exc:
-        if exc.name in ("ao_core", "ao_core.stats"):
-            raise ImportError(
-                "PSF diagnostics require the optional 'cubesim[stats]' extra. "
-                "Install AO Core and enable the stats extra with pip install '.[stats]'."
-            ) from exc
-        raise
+    from ao_core.stats import PsfMetadata, compute_psf_stats
 
     apertures = ee_apertures.to(u.mas)
     if psf.wavelength is not None and psf.pupil is not None:

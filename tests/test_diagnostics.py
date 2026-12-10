@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
-import sys
 
 import astropy.units as u
 import numpy as np
 import pytest
+from ao_core.stats import PsfMetadata, compute_psf_stats
 
 import cubesim
-import cubesim.diagnostics as diagnostics
+from cubesim import diagnostics
 
 
 @pytest.fixture
@@ -34,9 +34,6 @@ def psf_result(instrument_data):
 
 
 def test_direct_psf_stats_use_pixel_scale_without_strehl(psf_result) -> None:
-    pytest.importorskip("ao_core.stats")
-    from ao_core.stats import compute_psf_stats
-
     apertures = np.array([20, 50, 100]) * u.mas
 
     measured = diagnostics.psf_stats(psf_result, ee_apertures=apertures)
@@ -60,9 +57,6 @@ def test_direct_psf_stats_use_pixel_scale_without_strehl(psf_result) -> None:
 
 
 def test_psf_stats_use_full_metadata_for_strehl(psf_result) -> None:
-    pytest.importorskip("ao_core.stats")
-    from ao_core.stats import PsfMetadata, compute_psf_stats
-
     pupil = np.ones((32, 32)) * u.one
     hybrid_psf = replace(psf_result, wavelength=1.1 * u.um, pupil=pupil)
     apertures = np.array([20, 50, 100]) * u.mas
@@ -87,7 +81,6 @@ def test_psf_stats_use_full_metadata_for_strehl(psf_result) -> None:
 
 
 def test_psf_stats_validate_input_and_apertures(psf_result) -> None:
-    pytest.importorskip("ao_core.stats")
     with pytest.raises(TypeError, match="structured result.psf"):
         diagnostics.psf_stats(psf_result.data, ee_apertures=[20] * u.mas)
     with pytest.raises(TypeError, match="angular Quantity"):
@@ -96,10 +89,3 @@ def test_psf_stats_validate_input_and_apertures(psf_result) -> None:
         diagnostics.psf_stats(psf_result, ee_apertures=20 * u.mas)
     with pytest.raises(ValueError, match="finite values > 0"):
         diagnostics.psf_stats(psf_result, ee_apertures=[0] * u.mas)
-
-
-def test_psf_stats_reports_missing_optional_dependency(psf_result, monkeypatch) -> None:
-    monkeypatch.setitem(sys.modules, "ao_core.stats", None)
-
-    with pytest.raises(ImportError, match=r"cubesim\[stats\]"):
-        diagnostics.psf_stats(psf_result, ee_apertures=[100] * u.mas)

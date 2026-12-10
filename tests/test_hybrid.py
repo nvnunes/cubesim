@@ -427,7 +427,10 @@ def test_hybrid_wavelength_endpoints_and_direct_psf_equivalence(
 
 def test_real_hybrid_models_one_science_psf_and_resolves_photon_rates(instrument_data) -> None:
     hybrid = pytest.importorskip("hybrid_ao_psf")
-    from ngs_photometry import WFSPhotometryConfig, magnitudes_to_effective_photons_per_second
+    from ao_core.photometry import (
+        WFSPhotometryConfig,
+        magnitudes_to_effective_photons_per_second,
+    )
 
     _bundle(instrument_data)
     (instrument_data / "mastsel.ini").write_text(

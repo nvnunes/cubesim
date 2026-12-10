@@ -349,6 +349,25 @@ result = etc.run(
   the combined detector-resolution target cube, and the transmission, sky, and
   thermal models sampled on the detector wavelength grid.
 
+Use `etc.run(backend="simple")` for direct detector resampling and
+full-band varying-velocity calculations. Use `backend="cpu"` for sparse
+detector resampling and to restrict Doppler interpolation and spatial
+convolution to channels that can receive nonzero signal. The CPU backend
+also reuses the PSF's Fourier transform across wavelength chunks and sizes
+the transform for the retained spatial crop. It crops the rows between the
+two inverse spatial transforms to limit the second pass to the retained
+rows. These paths use float64.
+
+Use `backend="mps"` on Apple Silicon to run the varying-velocity spatial FFT
+in float32. CubeSim uses float64 CPU calculations for the other steps and
+when MPS is unavailable. All backends apply the line-spread function over
+the full spectral grid. Install the optional dependency with
+`pip install 'cubesim[mps]'`. `Etc.supported_backends` lists the backend names
+accepted by the installed CubeSim version.
+
+CubeSim defaults to `"cpu"`. See [Development Setup](development.md#environment)
+for the AO Core requirement.
+
 Every calculation can draw random Poisson-plus-Gaussian, sky-subtracted data
 after the deterministic run:
 
@@ -378,11 +397,8 @@ result layout, units, aperture products, and save formats.
 
 ## Measure The PSF
 
-PSF measurements require the optional `cubesim[stats]` extra; follow the
-[README installation steps](https://github.com/nvnunes/cubesim/blob/develop/README.md#installation).
-They are separate from the ETC result. Pass the retained PSF to
-the diagnostics submodule with the full widths of the square apertures to
-measure:
+Pass the retained PSF to the diagnostics submodule with the full widths of
+the square apertures to measure.
 
 ```python
 import cubesim.diagnostics as diagnostics
