@@ -524,6 +524,45 @@ def test_repeated_runs_preserve_results_and_combine_targets(instrument_data) -> 
     assert np.allclose(second.models.combined.value, 2 * first_combined.value)
 
 
+def test_new_reuses_instrument_selection_and_starts_a_fresh_request(
+    instrument_data, monkeypatch
+) -> None:
+    expected = _configured_etc(instrument_data).run()
+    template = _configured_etc(instrument_data)
+    template.set_pointing(position_angle=15 * u.deg)
+    template.add_aperture(name="template", size=(1, 1, 3))
+
+    def unexpected_load(*args):
+        pytest.fail("Creating a new ETC reread the instrument files.")
+
+    monkeypatch.setattr("cubesim.etc.load_instrument", unexpected_load)
+    etc = template.new()
+    with pytest.raises(ValueError, match="at least one target"):
+        etc.run()
+    etc.add_target(
+        ifu_offset=(0 * u.arcsec, 0 * u.arcsec),
+        spatial=cubesim.Point(),
+        spectrum=_line(),
+    )
+    with pytest.raises(ValueError, match=r"set_exposure\(\)"):
+        etc.run()
+    etc.set_exposure(time=100 * u.s, n_target=2)
+    with pytest.raises(ValueError, match=r"set_psf\(\)"):
+        etc.run()
+    etc.set_psf(np.ones((5, 5)), pixel_scale=10 * u.mas)
+    actual = etc.run()
+
+    assert actual.options.scale == expected.options.scale
+    assert actual.options.disperser == expected.options.disperser
+    assert actual.options.atmosphere == expected.options.atmosphere
+    assert actual.options.position_angle == 0 * u.deg
+    assert not actual.apertures
+    np.testing.assert_array_equal(actual.snr, expected.snr)
+    assert template.run().apertures[0].name == "template"
+    with pytest.raises(ValueError, match="at least one target"):
+        template.new().run()
+
+
 def test_caller_owned_arrays_are_copied(instrument_data) -> None:
     psf = np.zeros((5, 5))
     psf[2, 2] = 1

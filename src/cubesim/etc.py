@@ -12,7 +12,11 @@ from astropy.coordinates import SkyCoord
 
 from cubesim._calculation import calculate
 from cubesim._hybrid import model_psf
-from cubesim._instrument import InstrumentSelection, load_instrument
+from cubesim._instrument import (
+    InstrumentDefinition,
+    InstrumentSelection,
+    load_instrument,
+)
 from cubesim._psf import Psf, load_psf
 from cubesim._result import (
     EtcResult,
@@ -109,8 +113,26 @@ class Etc:
     """
 
     def __init__(self, instrument_data: str | Path) -> None:
-        self._instrument = load_instrument(instrument_data)
-        self._selection: InstrumentSelection | None = None
+        self._initialize(load_instrument(instrument_data))
+
+    def new(self) -> Etc:
+        """Create a fresh ETC with the loaded instrument and current selection.
+
+        The new calculation shares the in-memory instrument data. Pointing,
+        targets, PSF, apertures, exposure, and sky subtraction use the same
+        initial state as a newly constructed ETC.
+        """
+        etc = Etc.__new__(Etc)
+        etc._initialize(self._instrument, self._selection)
+        return etc
+
+    def _initialize(
+        self,
+        instrument: InstrumentDefinition,
+        selection: InstrumentSelection | None = None,
+    ) -> None:
+        self._instrument = instrument
+        self._selection = selection
         self._psf: Psf | None = None
         self._hybrid_psf: _HybridRequest | None = None
         self._targets: list[_TargetRequest] = []
